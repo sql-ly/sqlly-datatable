@@ -45,6 +45,14 @@
 //!   aggregated value, driving source rows), and double-clicking any value
 //!   cell drills through: the flat grid is filtered to exactly the rows
 //!   behind that cell and brought to the front.
+//! * Embedding a single view with no chrome: [`SidebarMode::Hidden`] drops
+//!   the pivot or chart control panel,
+//!   [`SqllyDataTableBuilder::available_tabs`],
+//!   [`SqllyDataTableBuilder::tab_bar`], and
+//!   [`SqllyDataTableBuilder::tab_switching`] choose the views, hide the tab
+//!   bar, and lock the user to one view, and [`GridChrome`] turns off the
+//!   decorative extras. Notes that say the data is partial, capped,
+//!   summarized, filtered, or stale always draw (see [`grid::chrome`]).
 //!
 //! The crate is intentionally GPUI-only on the UI side; the pure formatter in
 //! [`mod@format`] is usable in any context (export pipelines, server-side preview,
@@ -137,10 +145,11 @@ pub use filter::{ColumnFilter, FilterPredicate, NumberOp, TextOp};
 pub use font::{grid_font_family, set_grid_font_family};
 pub use grid::{
     BusyState, ColumnContext, ContextMenu, ContextMenuItem, ContextMenuProvider,
-    ContextMenuRequest, ContextMenuSelection, ContextMenuTarget, FilterPanel, GridState, GridTab,
-    GridTheme, GridThemePair, HitResult, MenuAction, MenuItem, PivotSidebarPosition,
-    ReferenceHighlights, RowAction, RowGroup, RowWindow, ScrollbarAxis, SelectedCellContext,
-    SelectedRowContext, Selection, SortDirection, SqllyDataTable, SqllyDataTableBuilder,
+    ContextMenuRequest, ContextMenuSelection, ContextMenuTarget, FilterPanel, GridChrome,
+    GridState, GridTab, GridTheme, GridThemePair, HitResult, MenuAction, MenuItem,
+    PivotSidebarPosition, ReferenceHighlights, RowAction, RowGroup, RowWindow, ScrollbarAxis,
+    SelectedCellContext, SelectedRowContext, Selection, SidebarMode, SortDirection, SqllyDataTable,
+    SqllyDataTableBuilder,
 };
 pub use source::{
     RowSource, RowSourceDrill, RowSourceDrillClearHandler, RowSourceDrillHandler, RowSourceError,

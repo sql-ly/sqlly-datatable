@@ -3,6 +3,7 @@
 //! the 0.1.x API working; new code should prefer importing from the canonical
 //! `crate::grid::*` paths.
 
+pub mod chrome;
 pub mod context_menu;
 pub mod menu;
 pub(crate) mod motion;
@@ -17,6 +18,7 @@ pub mod widget;
 
 // Flat re-exports so external code can write `use sqlly_datatable::GridState`
 // without mapping the internal split.
+pub use chrome::{GridChrome, SidebarMode};
 pub use context_menu::{
     ColumnContext, ContextMenuItem, ContextMenuProvider, ContextMenuRequest, ContextMenuSelection,
     ContextMenuTarget, SelectedCellContext, SelectedRowContext,

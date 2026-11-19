@@ -153,7 +153,9 @@ impl PaintData {
             hover_hit: s.hover_hit,
             row_actions_enabled: s.row_actions.is_some(),
             row_actions_edit: s.row_actions.as_ref().is_some_and(|r| r.edit_enabled),
-            empty_text: if s.config.empty_text == "No rows" {
+            empty_text: if !s.empty_state_hint {
+                String::new()
+            } else if s.config.empty_text == "No rows" {
                 crate::localization::text("datatable.grid.empty_state.no_rows")
             } else {
                 s.config.empty_text.clone()

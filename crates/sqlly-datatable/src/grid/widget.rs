@@ -10,6 +10,7 @@ use crate::chart::widget::{ChartCanvas, DEFAULT_CHART_SIDEBAR_WIDTH};
 use crate::config::GridConfig;
 use crate::data::GridData;
 use crate::filter::{ColumnFilter, FilterPredicate};
+use crate::grid::chrome::{GridChrome, SidebarMode};
 use crate::grid::context_menu::{ContextMenuProvider, ContextMenuProviderHandle};
 use crate::grid::paint::{paint_grid, paint_status_bar, PaintData, StatusBarData};
 use crate::grid::selection::Selection;
@@ -162,7 +163,7 @@ pub struct SqllyDataTable {
     pivot_locked: bool,
     pivot_status: Option<String>,
     pivot_sidebar_position: PivotSidebarPosition,
-    pivot_sidebar_collapsed: bool,
+    pivot_sidebar_mode: SidebarMode,
     pivot_sidebar_width: f32,
     /// Split state owned by `gpui-component`'s resizable panel group. Created
     /// lazily on the first pivot render; dropped (and thus re-seeded from
@@ -187,7 +188,7 @@ pub struct SqllyDataTable {
     chart_locked: bool,
     chart_status: Option<String>,
     chart_sidebar_position: PivotSidebarPosition,
-    chart_sidebar_collapsed: bool,
+    chart_sidebar_mode: SidebarMode,
     chart_sidebar_width: f32,
     /// Split state for the chart sidebar's resizable panel group; created
     /// lazily on the first chart render and re-seeded on a side switch (see
@@ -213,6 +214,16 @@ pub struct SqllyDataTable {
     /// Set while the drill banner belongs to the host: Clear calls this
     /// instead of resetting the grid's own filters.
     drill_clear_handler: Option<RowSourceDrillClearHandler>,
+    /// The views the host offers (see [`Self::set_available_tabs`]);
+    /// `None` offers every configured view.
+    available_tabs: Option<Vec<GridTab>>,
+    /// Whether the tab bar is drawn (see [`Self::set_tab_bar_visible`]).
+    tab_bar_visible: bool,
+    /// Whether the user may change the active view (see
+    /// [`Self::set_tab_switching`]).
+    tab_switching: bool,
+    /// Decorative chrome toggles (see [`Self::set_chrome`]).
+    chrome: GridChrome,
 }
 
 impl SqllyDataTable {
@@ -226,7 +237,7 @@ impl SqllyDataTable {
             pivot_locked: false,
             pivot_status: None,
             pivot_sidebar_position: PivotSidebarPosition::Left,
-            pivot_sidebar_collapsed: false,
+            pivot_sidebar_mode: SidebarMode::Expanded,
             pivot_sidebar_width: DEFAULT_PIVOT_SIDEBAR_WIDTH,
             pivot_sidebar_resize: None,
             pivot_sidebar_width_dirty: false,
@@ -235,7 +246,7 @@ impl SqllyDataTable {
             chart_locked: false,
             chart_status: None,
             chart_sidebar_position: PivotSidebarPosition::Left,
-            chart_sidebar_collapsed: false,
+            chart_sidebar_mode: SidebarMode::Expanded,
             chart_sidebar_width: DEFAULT_CHART_SIDEBAR_WIDTH,
             chart_sidebar_resize: None,
             chart_sidebar_width_dirty: false,
@@ -244,6 +255,10 @@ impl SqllyDataTable {
             row_source: None,
             row_source_drill_handler: None,
             drill_clear_handler: None,
+            available_tabs: None,
+            tab_bar_visible: true,
+            tab_switching: true,
+            chrome: GridChrome::full(),
         }
     }
 
@@ -266,14 +281,18 @@ impl SqllyDataTable {
             chart: None,
             chart_save_config_handler: None,
             chart_sidebar_position: PivotSidebarPosition::Left,
-            chart_sidebar_collapsed: false,
+            chart_sidebar_mode: SidebarMode::Expanded,
             chart_sidebar_width: DEFAULT_CHART_SIDEBAR_WIDTH,
             pivot_sidebar_position: PivotSidebarPosition::Left,
-            pivot_sidebar_collapsed: false,
+            pivot_sidebar_mode: SidebarMode::Expanded,
             pivot_sidebar_width: DEFAULT_PIVOT_SIDEBAR_WIDTH,
             pivot_row_height: DEFAULT_PIVOT_ROW_HEIGHT,
             pivot_column_width: DEFAULT_PIVOT_COLUMN_WIDTH,
             frozen_columns: 0,
+            available_tabs: None,
+            tab_bar_visible: true,
+            tab_switching: true,
+            chrome: GridChrome::full(),
         }
     }
 
@@ -349,15 +368,41 @@ impl SqllyDataTable {
         self.pivot_sidebar_position = position;
     }
 
-    /// Whether the pivot control panel is collapsed into its divider.
+    /// Whether the pivot control panel is not fully showing: `true` while
+    /// it is collapsed into its rail and also while it is
+    /// [`SidebarMode::Hidden`]. Read [`Self::pivot_sidebar_mode`] to tell
+    /// the two apart.
     #[must_use]
     pub fn pivot_sidebar_collapsed(&self) -> bool {
-        self.pivot_sidebar_collapsed
+        self.pivot_sidebar_mode.is_collapsed()
     }
 
-    /// Collapse or expand the pivot control panel.
+    /// Collapse (`true`) or expand (`false`) the pivot control panel. This
+    /// sets [`SidebarMode::Collapsed`] or [`SidebarMode::Expanded`], so it
+    /// also brings back a hidden panel.
     pub fn set_pivot_sidebar_collapsed(&mut self, collapsed: bool) {
-        self.pivot_sidebar_collapsed = collapsed;
+        self.pivot_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+    }
+
+    /// How the pivot control panel is shown.
+    #[must_use]
+    pub fn pivot_sidebar_mode(&self) -> SidebarMode {
+        self.pivot_sidebar_mode
+    }
+
+    /// Expand, collapse or hide the pivot control panel. While
+    /// [`SidebarMode::Hidden`] the pivot grid takes the full width and no
+    /// rail or toggle is drawn, so the user cannot bring the panel back.
+    pub fn set_pivot_sidebar_mode(&mut self, mode: SidebarMode) {
+        self.pivot_sidebar_mode = mode;
+    }
+
+    /// The collapse strip and rail's click: a no-op while the host has the
+    /// panel hidden, so a stray click can never resurrect it.
+    fn ui_set_pivot_sidebar_collapsed(&mut self, collapsed: bool) {
+        if self.pivot_sidebar_mode != SidebarMode::Hidden {
+            self.pivot_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+        }
     }
 
     /// Current width of the expanded pivot control panel, in pixels.
@@ -407,10 +452,15 @@ impl SqllyDataTable {
     /// rendered beside the Pivot title while locked, for example `Loading`.
     /// Locking an active pivot returns immediately to the flat grid so a host
     /// can continue streaming rows without recomputing the pivot snapshot.
+    ///
+    /// When the Rows view is not offered (see [`Self::set_available_tabs`])
+    /// there is no grid to return to: a locked active pivot stays on screen
+    /// with `status` floated over it and stops following the grid's rows
+    /// until it is unlocked.
     pub fn set_pivot_locked(&mut self, locked: bool, status: Option<String>) {
         self.pivot_locked = locked;
         self.pivot_status = locked.then_some(status).flatten();
-        if locked {
+        if locked && self.tab_allowed(GridTab::Grid) {
             self.active_tab = GridTab::Grid;
         }
     }
@@ -419,10 +469,13 @@ impl SqllyDataTable {
     /// rendered beside the Chart title while locked, for example `Loading`.
     /// Locking an active chart returns immediately to the flat grid so a host
     /// can continue streaming rows.
+    ///
+    /// Without the Rows view a locked active chart stays on screen, as
+    /// [`Self::set_pivot_locked`] describes.
     pub fn set_chart_locked(&mut self, locked: bool, status: Option<String>) {
         self.chart_locked = locked;
         self.chart_status = locked.then_some(status).flatten();
-        if locked {
+        if locked && self.tab_allowed(GridTab::Grid) {
             self.active_tab = GridTab::Grid;
         }
     }
@@ -430,8 +483,16 @@ impl SqllyDataTable {
     /// Switch between the flat grid and the pivot view. Switching to the
     /// pivot re-syncs its source snapshot if the grid's data changed (e.g.
     /// rows were appended). No-op when the pivot tab is not enabled and
-    /// `Pivot` is requested.
+    /// `Pivot` is requested, when the requested tab is locked, and when it
+    /// is not among [`Self::available_tabs`].
+    ///
+    /// This is the host's switch and works with
+    /// [`Self::set_tab_switching`] off; only the user is held to the
+    /// current view.
     pub fn set_active_tab(&mut self, tab: GridTab, cx: &mut App) {
+        if !self.tab_allowed(tab) {
+            return;
+        }
         if tab == GridTab::Pivot {
             if self.pivot.is_none() || self.pivot_locked {
                 return;
@@ -469,12 +530,15 @@ impl SqllyDataTable {
             cx,
         ));
         self.push_row_source_into_tabs(cx);
+        self.ensure_active_tab_offered();
     }
 
-    /// Remove the pivot tab and return to the flat grid.
+    /// Remove the pivot tab and return to the flat grid (or, when the Rows
+    /// view is not offered, to the chart if it is).
     pub fn disable_pivot(&mut self) {
         self.pivot = None;
         self.active_tab = GridTab::Grid;
+        self.ensure_active_tab_offered();
     }
 
     /// Register (or replace) the pivot's right-click menu provider at
@@ -610,10 +674,16 @@ impl SqllyDataTable {
     /// Show the Grid tab's drill banner for a host-filtered view: `label`
     /// names the filter, and the banner's Clear calls `on_clear` (deferred)
     /// for the host to restore the full result. Switches to the Grid tab.
+    ///
+    /// When the Rows view is not offered (see [`Self::set_available_tabs`])
+    /// the banner is recorded but the active view does not change; the
+    /// banner shows whenever the Grid tab is.
     pub fn show_row_source_drill(&mut self, label: String, on_clear: RowSourceDrillClearHandler) {
         self.drill_filter = Some(label);
         self.drill_clear_handler = Some(on_clear);
-        self.active_tab = GridTab::Grid;
+        if self.tab_allowed(GridTab::Grid) {
+            self.active_tab = GridTab::Grid;
+        }
     }
 
     /// Dismiss a host-shown drill banner without calling its clear handler
@@ -639,17 +709,7 @@ impl SqllyDataTable {
     /// Hand the current row source to whichever of the pivot and chart
     /// states do not have it yet.
     fn push_row_source_into_tabs(&self, cx: &mut App) {
-        let drill_enabled = self.row_source_drill_handler.is_some();
-        if let Some(parts) = &self.pivot {
-            parts
-                .state
-                .update(cx, |ps, _cx| ps.source_drill_enabled = drill_enabled);
-        }
-        if let Some(parts) = &self.chart {
-            parts
-                .state
-                .update(cx, |cs, _cx| cs.source_drill_enabled = drill_enabled);
-        }
+        self.push_drill_routing(cx);
         let columns = self.state.read(cx).data.columns.clone();
         let source = self.row_source.clone();
         let installed = |current: bool, is_same: bool| match &source {
@@ -710,15 +770,41 @@ impl SqllyDataTable {
         self.chart_sidebar_position = position;
     }
 
-    /// Whether the chart control panel is collapsed into its divider.
+    /// Whether the chart control panel is not fully showing: `true` while
+    /// it is collapsed into its rail and also while it is
+    /// [`SidebarMode::Hidden`]. Read [`Self::chart_sidebar_mode`] to tell
+    /// the two apart.
     #[must_use]
     pub fn chart_sidebar_collapsed(&self) -> bool {
-        self.chart_sidebar_collapsed
+        self.chart_sidebar_mode.is_collapsed()
     }
 
-    /// Collapse or expand the chart control panel.
+    /// Collapse (`true`) or expand (`false`) the chart control panel. This
+    /// sets [`SidebarMode::Collapsed`] or [`SidebarMode::Expanded`], so it
+    /// also brings back a hidden panel.
     pub fn set_chart_sidebar_collapsed(&mut self, collapsed: bool) {
-        self.chart_sidebar_collapsed = collapsed;
+        self.chart_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+    }
+
+    /// How the chart control panel is shown.
+    #[must_use]
+    pub fn chart_sidebar_mode(&self) -> SidebarMode {
+        self.chart_sidebar_mode
+    }
+
+    /// Expand, collapse or hide the chart control panel. While
+    /// [`SidebarMode::Hidden`] the chart takes the full width and no rail
+    /// or toggle is drawn, so the user cannot bring the panel back.
+    pub fn set_chart_sidebar_mode(&mut self, mode: SidebarMode) {
+        self.chart_sidebar_mode = mode;
+    }
+
+    /// The collapse strip and rail's click; see
+    /// [`Self::ui_set_pivot_sidebar_collapsed`].
+    fn ui_set_chart_sidebar_collapsed(&mut self, collapsed: bool) {
+        if self.chart_sidebar_mode != SidebarMode::Hidden {
+            self.chart_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+        }
     }
 
     /// Current width of the expanded chart control panel, in pixels.
@@ -746,14 +832,17 @@ impl SqllyDataTable {
         }
         self.chart = Some(build_chart_parts(&self.state, config, None, cx));
         self.push_row_source_into_tabs(cx);
+        self.ensure_active_tab_offered();
     }
 
-    /// Remove the chart tab and return to the flat grid.
+    /// Remove the chart tab and return to the flat grid (or, when the Rows
+    /// view is not offered, to the pivot if it is).
     pub fn disable_chart(&mut self) {
         self.chart = None;
         if self.active_tab == GridTab::Chart {
             self.active_tab = GridTab::Grid;
         }
+        self.ensure_active_tab_offered();
     }
 
     /// Register (or replace) the chart's save-configuration action at
@@ -805,6 +894,223 @@ impl SqllyDataTable {
             }
         });
     }
+
+    // ------------------------------------------------------------------
+    // Embedding: which views exist, the tab bar, view locking, chrome
+    // ------------------------------------------------------------------
+
+    /// The views offered to the user, in tab order: the flat grid, then the
+    /// pivot and the chart when enabled, minus any the host left out with
+    /// [`Self::set_available_tabs`].
+    #[must_use]
+    pub fn available_tabs(&self) -> Vec<GridTab> {
+        ALL_TABS
+            .into_iter()
+            .filter(|&tab| self.tab_offered(tab))
+            .collect()
+    }
+
+    /// Choose which views exist for the user. `Some(tabs)` offers only the
+    /// listed views; a listed Pivot or Chart still needs that tab enabled,
+    /// and order and duplicates are ignored. `None` restores the default:
+    /// the flat grid plus whichever of Pivot and Chart are enabled.
+    ///
+    /// Views left out get no tab and cannot be activated by the user or by
+    /// [`Self::set_active_tab`]. When the active view is left out, the
+    /// widget moves to the first offered view in Grid, Pivot, Chart order
+    /// (the flat grid when none is). Without the Grid view, pivot and chart
+    /// drills cannot land on filtered rows; see [`Self::set_tab_switching`]
+    /// for where they go instead.
+    pub fn set_available_tabs(&mut self, tabs: Option<&[GridTab]>, cx: &mut App) {
+        self.available_tabs = tabs.map(normalize_tabs);
+        let before = self.active_tab;
+        self.ensure_active_tab_offered();
+        if self.active_tab != before {
+            match self.active_tab {
+                GridTab::Pivot => self.sync_pivot_source(cx),
+                GridTab::Chart => self.sync_chart_source(cx),
+                GridTab::Grid => {}
+            }
+        }
+        self.push_drill_routing(cx);
+    }
+
+    /// Whether the given view is offered: enabled, and allowed by
+    /// [`Self::set_available_tabs`].
+    #[must_use]
+    pub fn is_tab_available(&self, tab: GridTab) -> bool {
+        self.tab_offered(tab)
+    }
+
+    /// Whether the Grid / Pivot / Chart tab bar is drawn.
+    #[must_use]
+    pub fn tab_bar_visible(&self) -> bool {
+        self.tab_bar_visible
+    }
+
+    /// Show or hide the tab bar. Hidden, the active view fills the widget;
+    /// combine with [`Self::set_tab_switching`] (or a single available
+    /// view) for an embedded grid, pivot or chart.
+    pub fn set_tab_bar_visible(&mut self, visible: bool) {
+        self.tab_bar_visible = visible;
+    }
+
+    /// Whether the user may change the active view.
+    #[must_use]
+    pub fn tab_switching(&self) -> bool {
+        self.tab_switching
+    }
+
+    /// Let the user change the active view (`true`, the default) or hold
+    /// them to the current one (`false`). Off, tab clicks do nothing, and
+    /// the two routes that jump to the Grid tab are redirected: a pivot
+    /// drill (double-click or "Show source rows") and a chart mark click
+    /// go to the host's [`Self::set_row_source_drill_handler`] as a
+    /// [`crate::RowSourceDrill`] even over in-memory rows, and do nothing
+    /// (the menu item is removed, marks stop looking clickable) when no
+    /// handler is registered. The host still switches views with
+    /// [`Self::set_active_tab`].
+    pub fn set_tab_switching(&mut self, enabled: bool, cx: &mut App) {
+        self.tab_switching = enabled;
+        self.push_drill_routing(cx);
+    }
+
+    /// The decorative chrome currently drawn.
+    #[must_use]
+    pub fn chrome(&self) -> GridChrome {
+        self.chrome
+    }
+
+    /// Turn decorative chrome on or off (see [`GridChrome`]). Notes that
+    /// say the data is partial, capped, summarized, filtered or stale are
+    /// drawn regardless.
+    pub fn set_chrome(&mut self, chrome: GridChrome, cx: &mut App) {
+        self.chrome = chrome;
+        self.push_chrome_into_states(cx);
+    }
+
+    /// Whether `tab` passes the host's [`Self::set_available_tabs`] list.
+    fn tab_allowed(&self, tab: GridTab) -> bool {
+        self.available_tabs
+            .as_ref()
+            .is_none_or(|tabs| tabs.contains(&tab))
+    }
+
+    /// Whether `tab` is enabled and allowed.
+    fn tab_offered(&self, tab: GridTab) -> bool {
+        let enabled = match tab {
+            GridTab::Grid => true,
+            GridTab::Pivot => self.pivot.is_some(),
+            GridTab::Chart => self.chart.is_some(),
+        };
+        enabled && self.tab_allowed(tab)
+    }
+
+    /// Whether the user (not the host) may move to `tab`.
+    fn user_can_switch_to(&self, tab: GridTab) -> bool {
+        self.tab_switching && self.tab_offered(tab)
+    }
+
+    fn tab_is_locked(&self, tab: GridTab) -> bool {
+        match tab {
+            GridTab::Grid => false,
+            GridTab::Pivot => self.pivot_locked,
+            GridTab::Chart => self.chart_locked,
+        }
+    }
+
+    /// Move off a view that is no longer offered. Never changes anything in
+    /// the default layout, where the flat grid is always offered and the
+    /// enable/disable paths already land on it.
+    fn ensure_active_tab_offered(&mut self) {
+        if self.tab_offered(self.active_tab) {
+            return;
+        }
+        self.active_tab = ALL_TABS
+            .into_iter()
+            .find(|&tab| self.tab_offered(tab) && !self.tab_is_locked(tab))
+            .unwrap_or(GridTab::Grid);
+    }
+
+    /// The stock layout: every configured view, a tab bar, and switching
+    /// on. Outside it the user may have no tab click that would re-sync a
+    /// pivot or chart, so the render path keeps the active one current.
+    fn is_default_tab_layout(&self) -> bool {
+        self.available_tabs.is_none() && self.tab_bar_visible && self.tab_switching
+    }
+
+    /// Tell the pivot and chart whether drills have a host to go to and
+    /// whether they may land on the Grid tab.
+    fn push_drill_routing(&self, cx: &mut App) {
+        let drill_enabled = self.row_source_drill_handler.is_some();
+        let drill_to_host = !self.user_can_switch_to(GridTab::Grid);
+        if let Some(parts) = &self.pivot {
+            parts.state.update(cx, |ps, _cx| {
+                ps.source_drill_enabled = drill_enabled;
+                ps.drill_to_host = drill_to_host;
+            });
+        }
+        if let Some(parts) = &self.chart {
+            parts.state.update(cx, |cs, _cx| {
+                cs.source_drill_enabled = drill_enabled;
+                cs.drill_to_host = drill_to_host;
+            });
+        }
+    }
+
+    /// Mirror [`GridChrome`] (and the pivot sidebar mode, which decides
+    /// whether the pivot's "drag fields" prompt points at anything) into
+    /// the states that paint it. Notifies only on change.
+    fn push_chrome_into_states(&self, cx: &mut App) {
+        let chrome = self.chrome;
+        self.state.update(cx, |s, cx| {
+            if s.empty_state_hint != chrome.empty_state {
+                s.empty_state_hint = chrome.empty_state;
+                cx.notify();
+            }
+        });
+        let setup_hint = chrome.empty_state && self.pivot_sidebar_mode != SidebarMode::Hidden;
+        if let Some(parts) = &self.pivot {
+            parts.state.update(cx, |ps, cx| {
+                if ps.empty_state_hint != chrome.empty_state || ps.setup_hint != setup_hint {
+                    ps.empty_state_hint = chrome.empty_state;
+                    ps.setup_hint = setup_hint;
+                    cx.notify();
+                }
+            });
+        }
+        if let Some(parts) = &self.chart {
+            parts.state.update(cx, |cs, cx| {
+                if cs.show_legend != chrome.chart_legend
+                    || cs.empty_state_hint != chrome.empty_state
+                {
+                    cs.show_legend = chrome.chart_legend;
+                    cs.empty_state_hint = chrome.empty_state;
+                    cx.notify();
+                }
+            });
+        }
+    }
+}
+
+/// The test-build debug selector of a tab in the tab bar.
+fn tab_selector(tab: GridTab) -> &'static str {
+    match tab {
+        GridTab::Grid => "datatable-tab-grid",
+        GridTab::Pivot => "datatable-tab-pivot",
+        GridTab::Chart => "datatable-tab-chart",
+    }
+}
+
+/// Every view, in tab order.
+const ALL_TABS: [GridTab; 3] = [GridTab::Grid, GridTab::Pivot, GridTab::Chart];
+
+/// A host's tab list in tab order, without duplicates.
+fn normalize_tabs(tabs: &[GridTab]) -> Vec<GridTab> {
+    ALL_TABS
+        .into_iter()
+        .filter(|tab| tabs.contains(tab))
+        .collect()
 }
 
 /// Create the chart entities over the grid's current data snapshot.
@@ -897,14 +1203,18 @@ pub struct SqllyDataTableBuilder {
     chart: Option<ChartConfig>,
     chart_save_config_handler: Option<ChartSaveConfigHandler>,
     chart_sidebar_position: PivotSidebarPosition,
-    chart_sidebar_collapsed: bool,
+    chart_sidebar_mode: SidebarMode,
     chart_sidebar_width: f32,
     pivot_sidebar_position: PivotSidebarPosition,
-    pivot_sidebar_collapsed: bool,
+    pivot_sidebar_mode: SidebarMode,
     pivot_sidebar_width: f32,
     pivot_row_height: f32,
     pivot_column_width: f32,
     frozen_columns: usize,
+    available_tabs: Option<Vec<GridTab>>,
+    tab_bar_visible: bool,
+    tab_switching: bool,
+    chrome: GridChrome,
 }
 
 impl SqllyDataTableBuilder {
@@ -1033,10 +1343,21 @@ impl SqllyDataTableBuilder {
         self
     }
 
-    /// Build the pivot control panel initially collapsed.
+    /// Build the pivot control panel initially collapsed. Same as
+    /// [`Self::pivot_sidebar_mode`] with [`SidebarMode::Collapsed`]
+    /// (`true`) or [`SidebarMode::Expanded`] (`false`); the later call wins.
     #[must_use]
     pub fn pivot_sidebar_collapsed(mut self, collapsed: bool) -> Self {
-        self.pivot_sidebar_collapsed = collapsed;
+        self.pivot_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+        self
+    }
+
+    /// Show the pivot control panel expanded (the default), collapsed into
+    /// its rail, or not at all ([`SidebarMode::Hidden`]: the pivot grid
+    /// takes the full width and the user cannot open the panel).
+    #[must_use]
+    pub fn pivot_sidebar_mode(mut self, mode: SidebarMode) -> Self {
+        self.pivot_sidebar_mode = mode;
         self
     }
 
@@ -1109,10 +1430,64 @@ impl SqllyDataTableBuilder {
         self
     }
 
-    /// Build the chart control panel initially collapsed.
+    /// Build the chart control panel initially collapsed. Same as
+    /// [`Self::chart_sidebar_mode`] with [`SidebarMode::Collapsed`]
+    /// (`true`) or [`SidebarMode::Expanded`] (`false`); the later call wins.
     #[must_use]
     pub fn chart_sidebar_collapsed(mut self, collapsed: bool) -> Self {
-        self.chart_sidebar_collapsed = collapsed;
+        self.chart_sidebar_mode = SidebarMode::from_collapsed(collapsed);
+        self
+    }
+
+    /// Show the chart control panel expanded (the default), collapsed into
+    /// its rail, or not at all ([`SidebarMode::Hidden`]: the plot takes the
+    /// full width and the user cannot open the panel).
+    #[must_use]
+    pub fn chart_sidebar_mode(mut self, mode: SidebarMode) -> Self {
+        self.chart_sidebar_mode = mode;
+        self
+    }
+
+    /// Offer only the listed views (see
+    /// [`SqllyDataTable::set_available_tabs`]). A listed Pivot or Chart
+    /// still needs [`Self::pivot`] or [`Self::chart`]. Without this call
+    /// every configured view is offered. The widget opens on the first
+    /// offered view in Grid, Pivot, Chart order, so `&[GridTab::Chart]`
+    /// opens straight onto the chart.
+    #[must_use]
+    pub fn available_tabs(mut self, tabs: &[GridTab]) -> Self {
+        self.available_tabs = Some(normalize_tabs(tabs));
+        self
+    }
+
+    /// Draw the tab bar (`true`, the default) or leave it out so the active
+    /// view fills the widget.
+    #[must_use]
+    pub fn tab_bar(mut self, visible: bool) -> Self {
+        self.tab_bar_visible = visible;
+        self
+    }
+
+    /// Alias of [`Self::tab_bar`].
+    #[must_use]
+    pub fn show_tab_bar(self, visible: bool) -> Self {
+        self.tab_bar(visible)
+    }
+
+    /// Let the user change the active view (`true`, the default) or hold
+    /// them to it (see [`SqllyDataTable::set_tab_switching`] for what
+    /// happens to drills).
+    #[must_use]
+    pub fn tab_switching(mut self, enabled: bool) -> Self {
+        self.tab_switching = enabled;
+        self
+    }
+
+    /// Choose which decorative chrome is drawn (default
+    /// [`GridChrome::full`]).
+    #[must_use]
+    pub fn chrome(mut self, chrome: GridChrome) -> Self {
+        self.chrome = chrome;
         self
     }
 
@@ -1148,7 +1523,7 @@ impl SqllyDataTableBuilder {
         let grouped_column = self.grouped_column;
         let pivot_config = self.pivot;
         let pivot_sidebar_position = self.pivot_sidebar_position;
-        let pivot_sidebar_collapsed = self.pivot_sidebar_collapsed;
+        let pivot_sidebar_mode = self.pivot_sidebar_mode;
         let pivot_sidebar_width = self.pivot_sidebar_width;
         let pivot_row_height = self.pivot_row_height;
         let pivot_column_width = self.pivot_column_width;
@@ -1188,18 +1563,22 @@ impl SqllyDataTableBuilder {
         let chart_config = self.chart;
         let chart_save_config_handler = self.chart_save_config_handler;
         let chart_sidebar_position = self.chart_sidebar_position;
-        let chart_sidebar_collapsed = self.chart_sidebar_collapsed;
+        let chart_sidebar_mode = self.chart_sidebar_mode;
+        let available_tabs = self.available_tabs;
+        let tab_bar_visible = self.tab_bar_visible;
+        let tab_switching = self.tab_switching;
+        let chrome = self.chrome;
         let chart_sidebar_width = self.chart_sidebar_width;
         let chart =
             chart_config.map(|cfg| build_chart_parts(&state, cfg, chart_save_config_handler, cx));
-        SqllyDataTable {
+        let mut table = SqllyDataTable {
             state,
             pivot,
             active_tab: GridTab::Grid,
             pivot_locked: false,
             pivot_status: None,
             pivot_sidebar_position,
-            pivot_sidebar_collapsed,
+            pivot_sidebar_mode,
             pivot_sidebar_width,
             pivot_sidebar_resize: None,
             pivot_sidebar_width_dirty: false,
@@ -1208,7 +1587,7 @@ impl SqllyDataTableBuilder {
             chart_locked: false,
             chart_status: None,
             chart_sidebar_position,
-            chart_sidebar_collapsed,
+            chart_sidebar_mode,
             chart_sidebar_width,
             chart_sidebar_resize: None,
             chart_sidebar_width_dirty: false,
@@ -1217,7 +1596,15 @@ impl SqllyDataTableBuilder {
             row_source: None,
             row_source_drill_handler: None,
             drill_clear_handler: None,
-        }
+            available_tabs,
+            tab_bar_visible,
+            tab_switching,
+            chrome,
+        };
+        table.ensure_active_tab_offered();
+        table.push_drill_routing(cx);
+        table.push_chrome_into_states(cx);
+        table
     }
 }
 
@@ -1339,13 +1726,31 @@ impl Render for SqllyDataTable {
             });
         }
 
+        self.push_chrome_into_states(cx);
+
+        // Outside the stock tab layout there may be no tab click to re-sync
+        // the active pivot or chart, so follow the grid's rows here (an Arc
+        // compare when nothing changed). A locked view keeps its snapshot.
+        if !self.is_default_tab_layout() {
+            match self.active_tab {
+                GridTab::Pivot if !self.pivot_locked => self.sync_pivot_source(cx),
+                GridTab::Chart if !self.chart_locked => self.sync_chart_source(cx),
+                _ => {}
+            }
+        }
+
+        // Whether a drill may take the user to the Grid tab. When it may
+        // not, the pivot and chart route drills to the host instead (see
+        // `push_drill_routing`), so anything queued here is dropped.
+        let can_land_on_grid = self.user_can_switch_to(GridTab::Grid);
+
         // Drill-through: a double-click on a pivot cell (or the built-in
         // "Show source rows" menu action) queued per-column value filters.
         // Apply them to the flat grid and switch to the Grid tab so the user
         // lands on exactly the rows that drive the clicked cell.
         if let Some(parts) = &self.pivot {
             let drill = parts.state.update(cx, |s, _cx| s.take_pending_drill_down());
-            if let Some(filter_sets) = drill {
+            if let Some(filter_sets) = drill.filter(|_| can_land_on_grid) {
                 let mut applied = false;
                 self.state.update(cx, |g, cx| {
                     // Filters are unsupported in windowed-row mode; the
@@ -1405,7 +1810,7 @@ impl Render for SqllyDataTable {
         // drive the clicked mark.
         if let Some(parts) = &self.chart {
             let navigate = parts.state.update(cx, |s, _| s.take_pending_navigate());
-            if let Some(source_rows) = navigate {
+            if let Some(source_rows) = navigate.filter(|_| can_land_on_grid) {
                 let mut applied = false;
                 // While the host shows a filtered view, row positions in the
                 // whole result no longer line up with the grid's rows.
@@ -1464,16 +1869,18 @@ impl Render for SqllyDataTable {
         }
 
         let theme = self.state.read(cx).theme.clone();
+        let switching = self.tab_switching;
         let tab = |label: String,
                    this_tab: GridTab,
                    active: bool,
                    locked: bool,
                    cx: &mut Context<Self>| {
             div()
+                .debug_selector(|| tab_selector(this_tab).into())
                 .px(px(14.0))
                 .py(px(5.0))
                 .text_size(px(13.0))
-                .when(!locked, |tab| tab.cursor_pointer())
+                .when(!locked && switching, |tab| tab.cursor_pointer())
                 .when(locked, |tab| tab.opacity(0.55))
                 .bg(if active { theme.bg } else { theme.header_bg })
                 .text_color(if active {
@@ -1488,11 +1895,11 @@ impl Render for SqllyDataTable {
                     theme.header_bg
                 })
                 .child(label)
-                .when(!locked, |tab| {
+                .when(!locked && switching, |tab| {
                     tab.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e: &MouseDownEvent, window, cx| {
-                            if this.active_tab == this_tab {
+                            if this.active_tab == this_tab || !this.tab_switching {
                                 return;
                             }
                             this.set_active_tab(this_tab, cx);
@@ -1540,42 +1947,45 @@ impl Render for SqllyDataTable {
             },
         );
 
-        let tab_bar = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .bg(theme.header_bg)
-            .border_b_1()
-            .border_color(theme.grid_line)
-            .child(tab(
-                crate::localization::text("datatable.grid.tabs.grid"),
-                GridTab::Grid,
-                self.active_tab == GridTab::Grid,
-                false,
-                cx,
-            ));
-        let tab_bar = if self.pivot.is_some() {
-            tab_bar.child(tab(
-                pivot_label,
-                GridTab::Pivot,
-                self.active_tab == GridTab::Pivot,
-                self.pivot_locked,
-                cx,
-            ))
-        } else {
+        // One tab per offered view; none at all while the bar is hidden.
+        let tab_bar = self.tab_bar_visible.then(|| {
+            let mut tab_bar = div()
+                .debug_selector(|| "datatable-tab-bar".into())
+                .flex()
+                .flex_row()
+                .flex_none()
+                .bg(theme.header_bg)
+                .border_b_1()
+                .border_color(theme.grid_line);
+            if self.tab_offered(GridTab::Grid) {
+                tab_bar = tab_bar.child(tab(
+                    crate::localization::text("datatable.grid.tabs.grid"),
+                    GridTab::Grid,
+                    self.active_tab == GridTab::Grid,
+                    false,
+                    cx,
+                ));
+            }
+            if self.tab_offered(GridTab::Pivot) {
+                tab_bar = tab_bar.child(tab(
+                    pivot_label,
+                    GridTab::Pivot,
+                    self.active_tab == GridTab::Pivot,
+                    self.pivot_locked,
+                    cx,
+                ));
+            }
+            if self.tab_offered(GridTab::Chart) {
+                tab_bar = tab_bar.child(tab(
+                    chart_label,
+                    GridTab::Chart,
+                    self.active_tab == GridTab::Chart,
+                    self.chart_locked,
+                    cx,
+                ));
+            }
             tab_bar
-        };
-        let tab_bar = if self.chart.is_some() {
-            tab_bar.child(tab(
-                chart_label,
-                GridTab::Chart,
-                self.active_tab == GridTab::Chart,
-                self.chart_locked,
-                cx,
-            ))
-        } else {
-            tab_bar
-        };
+        });
 
         let content: gpui::AnyElement = match self.active_tab {
             GridTab::Grid => {
@@ -1586,6 +1996,7 @@ impl Render for SqllyDataTable {
                     let table_clear = cx.entity().clone();
                     let hover_bg = theme.menu_hover_bg;
                     let banner = div()
+                        .debug_selector(|| "datatable-drill-banner".into())
                         .flex()
                         .flex_none()
                         .items_center()
@@ -1642,9 +2053,17 @@ impl Render for SqllyDataTable {
                     return div().size_full().child(grid_view);
                 };
                 let position = self.pivot_sidebar_position;
-                let collapsed = self.pivot_sidebar_collapsed;
+                let mode = self.pivot_sidebar_mode;
 
-                if collapsed {
+                if mode == SidebarMode::Hidden {
+                    // Hidden: no panel, rail or toggle; the pivot grid gets
+                    // the whole width.
+                    div()
+                        .size_full()
+                        .min_w_0()
+                        .child(parts.grid.clone())
+                        .into_any_element()
+                } else if mode == SidebarMode::Collapsed {
                     // Collapsed: a slim labelled rail where the sidebar was;
                     // clicking it expands the sidebar again.
                     let rail = sidebar_collapsed_rail(
@@ -1653,7 +2072,7 @@ impl Render for SqllyDataTable {
                         cx.entity().clone(),
                         "pivot-sidebar-rail",
                         crate::localization::text("datatable.grid.sidebar.collapsed_pivot"),
-                        |table| table.set_pivot_sidebar_collapsed(false),
+                        |table| table.ui_set_pivot_sidebar_collapsed(false),
                     );
                     let pivot_grid = div().flex_1().min_w_0().child(parts.grid.clone());
                     let pivot_view = div().flex().flex_row().size_full();
@@ -1697,7 +2116,7 @@ impl Render for SqllyDataTable {
                         position,
                         cx.entity().clone(),
                         "pivot-sidebar-toggle",
-                        |table| table.set_pivot_sidebar_collapsed(true),
+                        |table| table.ui_set_pivot_sidebar_collapsed(true),
                     );
                     let sidebar_body = div()
                         .flex_1()
@@ -1749,16 +2168,22 @@ impl Render for SqllyDataTable {
                     return div().size_full().child(grid_view);
                 };
                 let position = self.chart_sidebar_position;
-                let collapsed = self.chart_sidebar_collapsed;
+                let mode = self.chart_sidebar_mode;
 
-                if collapsed {
+                if mode == SidebarMode::Hidden {
+                    div()
+                        .size_full()
+                        .min_w_0()
+                        .child(parts.canvas.clone())
+                        .into_any_element()
+                } else if mode == SidebarMode::Collapsed {
                     let rail = sidebar_collapsed_rail(
                         &theme,
                         position,
                         cx.entity().clone(),
                         "chart-sidebar-rail",
                         crate::localization::text("datatable.grid.sidebar.collapsed_chart"),
-                        |table| table.set_chart_sidebar_collapsed(false),
+                        |table| table.ui_set_chart_sidebar_collapsed(false),
                     );
                     let canvas = div().flex_1().min_w_0().child(parts.canvas.clone());
                     let chart_view = div().flex().flex_row().size_full();
@@ -1795,7 +2220,7 @@ impl Render for SqllyDataTable {
                         position,
                         cx.entity().clone(),
                         "chart-sidebar-toggle",
-                        |table| table.set_chart_sidebar_collapsed(true),
+                        |table| table.ui_set_chart_sidebar_collapsed(true),
                     );
                     let sidebar_body = div()
                         .flex_1()
@@ -1845,11 +2270,30 @@ impl Render for SqllyDataTable {
             }
         };
 
+        // A locked view stays on screen only when there is no Rows view to
+        // fall back to; its numbers are then a stale snapshot, so the host's
+        // status (e.g. "Loading") floats over it whether or not a tab bar
+        // would have shown it.
+        let locked_status = match self.active_tab {
+            GridTab::Pivot if self.pivot_locked => self.pivot_status.clone(),
+            GridTab::Chart if self.chart_locked => self.chart_status.clone(),
+            _ => None,
+        };
+        let content = match locked_status {
+            Some(status) => div()
+                .relative()
+                .size_full()
+                .child(content)
+                .child(crate::pivot::widget::scan_status_pill(status, &theme))
+                .into_any_element(),
+            None => content,
+        };
+
         div()
             .flex()
             .flex_col()
             .size_full()
-            .child(tab_bar)
+            .children(tab_bar)
             .child(div().flex_1().min_h_0().child(content))
     }
 }
@@ -1924,6 +2368,7 @@ fn sidebar_collapsed_rail(
 
     div()
         .id(rail_id)
+        .debug_selector(|| rail_id.into())
         .w(px(24.0))
         .h_full()
         .flex_none()
@@ -1976,6 +2421,7 @@ fn sidebar_toggle_strip(
 
     div()
         .id(strip_id)
+        .debug_selector(|| strip_id.into())
         .w(px(16.0))
         .h_full()
         .flex_none()

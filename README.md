@@ -21,7 +21,7 @@ A configurable data grid component for GPUI, built for the needs of [sqlly.app](
 [dependencies]
 gpui = { package = "gpui-pre", version = "0.3.11" }
 gpui-component = "0.9"
-sqlly-datatable = "11.0"
+sqlly-datatable = "11.2"
 ```
 
 Call `sqlly_datatable::init(cx)` once at startup (it forwards to `gpui_component::init`, installing the toolkit theme the embedded widgets read). Hosts that already initialize `gpui-component` themselves can skip it.
@@ -80,6 +80,84 @@ All formatting and behavior is externally configurable via `GridConfig` with per
 - **Replacement rules** — find/replace pairs applied before or after formatting.
 - **Key bindings** — `SELECT ALL`, `COPY`, `COPY WITH HEADERS`, `PAGE UP`, `PAGE DOWN`, context-menu modifier. `KeyBinding::matches` is strict about modifier sets (an unrequested modifier disqualifies the binding).
 - **Empty state** — `GridConfig::empty_text` paints a centered hint when the grid has zero rows (default "No rows", localizable, empty string to disable).
+
+## Embedding a grid, pivot, or chart
+
+To embed a single view with no chrome (say, a chart on a dashboard) hide
+the tab bar, lock the view, hide the control panel, and turn off the
+decorative chrome:
+
+```rust
+use sqlly_datatable::{GridChrome, GridTab, SidebarMode, SqllyDataTable};
+
+let view = SqllyDataTable::builder(data)
+    .chart(chart_config)
+    .available_tabs(&[GridTab::Chart]) // the only view; opens on it
+    .tab_bar(false)                    // no Grid / Pivot / Chart tabs
+    .tab_switching(false)              // the user cannot change the view
+    .chart_sidebar_mode(SidebarMode::Hidden)
+    .chrome(GridChrome::none())
+    .build(cx);
+```
+
+Each piece also works on its own, and each has a runtime setter on
+`SqllyDataTable`.
+
+- **`SidebarMode`**: `pivot_sidebar_mode` / `chart_sidebar_mode` take
+  `Expanded` (the default), `Collapsed` (the slim rail), or `Hidden` (no
+  panel, rail, or toggle; the canvas gets the full width). The user cannot
+  bring a hidden panel back; only the host can, by changing the mode. The
+  older `*_sidebar_collapsed(bool)` APIs still work: they set
+  `Collapsed`/`Expanded`, and the getters report `Hidden` as collapsed.
+  A hidden pivot panel also drops the "Drag fields into Rows, Columns,
+  and Values" prompt, which would point at nothing.
+- **`available_tabs(&[GridTab])`** / `set_available_tabs(Option<&[GridTab]>, cx)`:
+  which views exist for the user (default: the flat grid plus whichever of
+  the pivot and chart are configured). Views left out get no tab and cannot
+  be activated, `set_active_tab` included.
+- **`tab_bar(bool)`** (alias `show_tab_bar`) / `set_tab_bar_visible(bool)`:
+  draw or drop the tab bar.
+- **`tab_switching(bool)`** / `set_tab_switching(bool, cx)`: off, the user
+  cannot change the active view. The host still can, with
+  `set_active_tab`.
+
+Outside the stock layout the active pivot or chart picks up new grid rows
+on render, since the user may have no tab click that would re-read them.
+
+### Drills when the view is locked
+
+A pivot drill (double-click a value, or "Show source rows in Grid") and a
+chart mark click normally filter or select rows on the Grid tab and switch
+to it. With `tab_switching(false)`, or without the Grid view in
+`available_tabs`, they cannot, so they go to the host's
+`set_row_source_drill_handler` as a `RowSourceDrill` (a banner label plus
+a row test), over in-memory rows as well as a row source. The host decides
+what to show, for example a separate grid. Without a handler they do
+nothing: the "Show source rows" menu item is removed and chart marks stop
+showing a pointer. The hidden grid is never filtered behind the user's back.
+
+### Chrome and honesty notes
+
+`GridChrome` toggles the purely decorative pieces: the chart legend strip
+(`chart_legend`) and the empty-state hints (`empty_state`: the grid's
+`empty_text`, the pivot's empty prompts, the chart's "No rows to
+chart"-style messages). The debug status bar is separate and off unless
+`debug_bar(true)`.
+
+Notes that tell the viewer the data on screen is partial, capped,
+summarized, filtered, or stale are not chrome, and nothing turns them off:
+
+- the chart's "Showing top N categories / the shape of N rows in M points"
+  note (it keeps drawing when the legend is hidden),
+- the "Pivoting… / Charting… N% of M rows" progress label and the
+  "Couldn't read all of the result rows" failure,
+- the drill banner over a filtered grid,
+- a locked view's host status. When the Grid view is not offered there is
+  nothing to fall back to, so `set_pivot_locked(true, Some(status))` keeps
+  the pivot on screen and floats `status` over it.
+
+Run `cargo run -p sqlly-datatable-sample -- --embedded pivot` (or `grid`,
+`chart`) to see an embedded view.
 
 ## Workspace
 

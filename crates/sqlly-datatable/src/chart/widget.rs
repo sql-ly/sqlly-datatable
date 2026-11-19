@@ -74,9 +74,14 @@ impl Render for ChartCanvas {
             (
                 s.theme.bg,
                 s.focus_handle.clone(),
-                s.config.navigate_on_click,
-                s.legend_entries(),
-                s.label_column_name(),
+                s.marks_clickable(),
+                // The legend is chrome; the truncation note is not.
+                if s.show_legend {
+                    s.legend_entries()
+                } else {
+                    Vec::new()
+                },
+                s.label_column_name().filter(|_| s.show_legend),
                 s.truncation_note(),
                 s.theme.muted_text,
             )
@@ -114,6 +119,7 @@ impl Render for ChartCanvas {
                 strip = strip.child(
                     div()
                         .id(SharedString::from(format!("chart-legend-{index}")))
+                        .debug_selector(|| "datatable-chart-legend".into())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -147,7 +153,13 @@ impl Render for ChartCanvas {
                 ));
             }
             if let Some(note) = truncation {
-                strip = strip.child(div().text_size(px(11.0)).text_color(muted_text).child(note));
+                strip = strip.child(
+                    div()
+                        .debug_selector(|| "datatable-chart-note".into())
+                        .text_size(px(11.0))
+                        .text_color(muted_text)
+                        .child(note),
+                );
             }
             strip
         });
@@ -172,6 +184,14 @@ impl Render for ChartCanvas {
                                 });
                                 CanvasData::Paint(Box::new(paint))
                             }
+                            // Progress and read failures always show; the
+                            // "nothing to chart" hints follow `GridChrome`.
+                            Err(_) if !s.empty_state_hint && s.scan_status().is_none() => {
+                                CanvasData::Empty {
+                                    message: String::new(),
+                                    text_color: s.theme.muted_text,
+                                }
+                            }
                             Err(message) => CanvasData::Empty {
                                 message: message.to_string(),
                                 text_color: s.theme.muted_text,
@@ -184,7 +204,9 @@ impl Render for ChartCanvas {
                             message,
                             text_color,
                         } => {
-                            paint_empty_message(&message, text_color, bounds, window, cx);
+                            if !message.is_empty() {
+                                paint_empty_message(&message, text_color, bounds, window, cx);
+                            }
                         }
                     },
                 )

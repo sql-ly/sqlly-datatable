@@ -59,6 +59,10 @@ pub(crate) struct PivotPaintData {
     /// Background-pivot progress or failure, painted in place of the empty
     /// state while there is no result to show.
     pub(crate) scan_status: Option<String>,
+    /// Paint the "no matching data" hint (see `PivotState::empty_state_hint`).
+    pub(crate) empty_state_hint: bool,
+    /// Paint the "drag fields" setup prompt (see `PivotState::setup_hint`).
+    pub(crate) setup_hint: bool,
     pub(crate) blank_label: String,
     /// Rubber-band overscroll translation (px added to the paint origin):
     /// the whole pivot surface — headers included — shifts by this while a
@@ -106,6 +110,8 @@ impl PivotPaintData {
             char_width: s.char_width,
             is_ready: s.config.is_ready(),
             scan_status: s.scan_status(),
+            empty_state_hint: s.empty_state_hint,
+            setup_hint: s.setup_hint,
             blank_label: s.config.blank_label.clone(),
             overscroll: s.scroll_overscroll_shift(),
         }
@@ -397,8 +403,12 @@ fn paint_pivot_content(
 
     // Empty state: prompt for configuration instead of painting a grid.
     if n_rows == 0 || n_cols == 0 {
+        // Progress and failure always show: they say why the pivot is
+        // empty. The two hints are chrome and follow `GridChrome`.
         let msg = match &data.scan_status {
             Some(status) if data.is_ready => status.clone(),
+            _ if data.is_ready && !data.empty_state_hint => return,
+            _ if !data.is_ready && !data.setup_hint => return,
             _ => crate::localization::text(if data.is_ready {
                 "datatable.pivot.empty_state.no_matching_data"
             } else {

@@ -367,6 +367,9 @@ pub struct GridState {
     /// default; enable via [`SqllyDataTableBuilder::debug_bar`] or
     /// [`GridState::set_debug_bar_enabled`].
     pub debug_bar_enabled: bool,
+    /// Paint the empty-result hint ([`GridConfig::empty_text`]). Mirrors
+    /// [`crate::GridChrome::empty_state`]; set by the host widget.
+    pub(crate) empty_state_hint: bool,
     pub click_pos: Option<Point<Pixels>>,
     pub click_hit: Option<HitResult>,
     pub hover_hit: Option<HitResult>,
@@ -897,6 +900,7 @@ impl GridState {
             last_mouse_pos: None,
             status_bar_height: 24.0,
             debug_bar_enabled: false,
+            empty_state_hint: true,
             click_pos: None,
             click_hit: None,
             hover_hit: None,

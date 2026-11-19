@@ -10,10 +10,63 @@ use gpui::{
     WindowOptions,
 };
 use sqlly_datatable::{
-    AggregationFn, Column, ColumnKind, ColumnOverride, ContextMenuItem, ContextMenuProvider,
-    ContextMenuRequest, GridConfig, GridData, GridState, GridThemePair, NumberFormat, PivotConfig,
-    PivotContextMenuProvider, PivotContextMenuRequest, PivotMenuItem, PivotState, SqllyDataTable,
+    AggregationFn, ChartAggregate, ChartConfig, ChartKind, ChartOrder, Column, ColumnKind,
+    ColumnOverride, ContextMenuItem, ContextMenuProvider, ContextMenuRequest, GridChrome,
+    GridConfig, GridData, GridState, GridTab, GridThemePair, NumberFormat, PivotConfig,
+    PivotContextMenuProvider, PivotContextMenuRequest, PivotMenuItem, PivotState, SidebarMode,
+    SqllyDataTable, SqllyDataTableBuilder,
 };
+
+/// Which single view the sample embeds, from `--embedded <grid|pivot|chart>`
+/// (or `--embedded=<view>`, or `SQLLY_SAMPLE_EMBED=<view>`). `None` runs the
+/// full tabbed demo.
+fn embedded_view() -> Option<GridTab> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut args = std::env::args().skip(1);
+        let mut requested = std::env::var("SQLLY_SAMPLE_EMBED").ok();
+        while let Some(arg) = args.next() {
+            if arg == "--embedded" {
+                requested = Some(args.next().unwrap_or_else(|| "grid".into()));
+            } else if let Some(view) = arg.strip_prefix("--embedded=") {
+                requested = Some(view.to_owned());
+            }
+        }
+        match requested?.to_ascii_lowercase().as_str() {
+            "pivot" => Some(GridTab::Pivot),
+            "chart" => Some(GridTab::Chart),
+            _ => Some(GridTab::Grid),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    None
+}
+
+/// Turn the builder into a chrome-free embed of one view: no tab bar, no
+/// way to switch views, no pivot/chart control panel, and no decorative
+/// chrome. Honesty notes (the chart's "Showing …", scan progress) still
+/// draw.
+fn embed(builder: SqllyDataTableBuilder, view: GridTab) -> SqllyDataTableBuilder {
+    builder
+        .available_tabs(&[view])
+        .tab_bar(false)
+        .tab_switching(false)
+        .pivot_sidebar_mode(SidebarMode::Hidden)
+        .chart_sidebar_mode(SidebarMode::Hidden)
+        .chrome(GridChrome::none())
+}
+
+/// Revenue by region as a bar chart, for the embedded chart demo.
+fn sample_chart_config() -> ChartConfig {
+    ChartConfig {
+        kind: ChartKind::Bar,
+        label_column: Some(4),  // region
+        value_columns: vec![2], // amount
+        aggregate: ChartAggregate::Sum,
+        order: ChartOrder::ValueDescending,
+        ..ChartConfig::default()
+    }
+}
 
 /// Everything the sample does once a GPUI `App` exists: initialize the
 /// toolkit, build the grid + pivot widget, and open the demo window. Shared
@@ -27,7 +80,8 @@ pub fn init_and_open(cx: &mut App) {
     sqlly_datatable::init(cx);
     cx.activate(true);
 
-    let view = SqllyDataTable::builder(data)
+    let embedded = embedded_view();
+    let builder = SqllyDataTable::builder(data)
         .config(config)
         .theme_family(ThemeChoice::Component.pair())
         .context_menu_provider(SampleMenuProvider)
@@ -35,8 +89,12 @@ pub fn init_and_open(cx: &mut App) {
         .pivot_context_menu_provider(SamplePivotMenuProvider)
         .pivot_save_config(|config, _cx| {
             println!("save pivot config: {config:?}");
-        })
-        .build(cx);
+        });
+    let builder = match embedded {
+        Some(view) => embed(builder.chart(sample_chart_config()), view),
+        None => builder,
+    };
+    let view = builder.build(cx);
     let focus = view.state.read(cx).focus_handle.clone();
 
     let options = WindowOptions {

@@ -173,6 +173,19 @@ pub struct ChartState {
     /// The host handles drill-through over the row source; set by the host
     /// grid.
     pub(crate) source_drill_enabled: bool,
+    /// The user cannot be taken to the Grid tab (tab switching is off, or
+    /// the Rows view is not offered), so a clicked mark goes to the host's
+    /// drill handler as a [`RowSourceDrill`], or does nothing without one.
+    /// Set by the host widget.
+    pub(crate) drill_to_host: bool,
+    /// Draw the legend strip's swatches and "by `<label>`" tag. Mirrors
+    /// [`crate::GridChrome::chart_legend`]; the "Showing …" note is drawn
+    /// regardless.
+    pub(crate) show_legend: bool,
+    /// Draw the "nothing to chart" message in place of an empty plot.
+    /// Mirrors [`crate::GridChrome::empty_state`]; progress and read
+    /// failures are drawn regardless.
+    pub(crate) empty_state_hint: bool,
     /// A clicked mark's rows as a drill over the row source, drained by
     /// `SqllyDataTable::render` and handed to the host.
     pending_source_drill: Option<RowSourceDrill>,
@@ -239,6 +252,9 @@ impl ChartState {
             histogram: None,
             label_index: None,
             source_drill_enabled: false,
+            drill_to_host: false,
+            show_legend: true,
+            empty_state_hint: true,
             pending_source_drill: None,
             source_columns,
             hidden: HashSet::new(),
@@ -763,6 +779,17 @@ impl ChartState {
         let Some((category, _)) = paint.hit_test(width, height, x, y) else {
             return false;
         };
+        // No Grid tab to land on: the host decides what a click shows.
+        if self.drill_to_host {
+            if !self.source_drill_enabled {
+                return false;
+            }
+            let Some(drill) = self.mark_drill(&paint, category) else {
+                return false;
+            };
+            self.pending_source_drill = Some(drill);
+            return true;
+        }
         let rows = paint
             .category_rows
             .get(category)
@@ -825,6 +852,21 @@ impl ChartState {
     /// Take the queued drill over the row source, if any.
     pub(crate) fn take_pending_source_drill(&mut self) -> Option<RowSourceDrill> {
         self.pending_source_drill.take()
+    }
+
+    /// Whether a click on a mark does anything: click-to-navigate is on and,
+    /// when there is no Grid tab to land on, a host drill handler is
+    /// registered.
+    #[must_use]
+    pub fn marks_clickable(&self) -> bool {
+        self.config.navigate_on_click && (!self.drill_to_host || self.source_drill_enabled)
+    }
+
+    /// Where the chart canvas painted on the last frame, in window
+    /// coordinates.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
     }
 
     /// Take the queued navigation rows, if any. Called by the host widget.

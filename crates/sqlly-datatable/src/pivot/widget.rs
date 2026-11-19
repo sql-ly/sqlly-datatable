@@ -208,6 +208,7 @@ impl Render for PivotGrid {
 /// canvas paints the same text in place of the empty state.)
 pub(crate) fn scan_status_pill(text: String, theme: &crate::grid::theme::GridTheme) -> gpui::Div {
     div()
+        .debug_selector(|| "datatable-status-pill".into())
         .absolute()
         .top(px(8.0))
         .right(px(8.0))

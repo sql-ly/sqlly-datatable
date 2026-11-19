@@ -406,6 +406,18 @@ pub struct PivotState {
     /// The host handles drill-through over the row source (it filters its
     /// own copy of the rows); set by the host grid.
     pub(crate) source_drill_enabled: bool,
+    /// The user cannot be taken to the Grid tab (tab switching is off, or
+    /// the Rows view is not offered), so drills go to the host's drill
+    /// handler as a [`RowSourceDrill`] even over in-memory rows, or do
+    /// nothing without one. Set by the host widget.
+    pub(crate) drill_to_host: bool,
+    /// Paint the "No data matches the current pivot filters." hint.
+    /// Mirrors [`crate::GridChrome::empty_state`].
+    pub(crate) empty_state_hint: bool,
+    /// Paint the "Drag fields into Rows, Columns, and Values" prompt. Off
+    /// with [`crate::GridChrome::empty_state`] and whenever the sidebar it
+    /// points at is [`crate::SidebarMode::Hidden`].
+    pub(crate) setup_hint: bool,
     /// A drill over the row source, drained by `SqllyDataTable::render` and
     /// handed to the host.
     pending_source_drill: Option<RowSourceDrill>,
@@ -533,6 +545,9 @@ impl PivotState {
             scan_failed: false,
             scanned_filter_values: HashMap::new(),
             source_drill_enabled: false,
+            drill_to_host: false,
+            empty_state_hint: true,
+            setup_hint: true,
             pending_source_drill: None,
             source_columns,
             resolved_formats,
@@ -1362,13 +1377,20 @@ impl PivotState {
     /// Queue the drill for `(row_key, col_key)`: grid filters over in-memory
     /// rows, a [`RowSourceDrill`] for the host over a row source.
     fn queue_drill(&mut self, row_key: usize, col_key: usize) {
-        if self.row_source.is_some() {
+        if self.drills_go_to_host() {
             if self.source_drill_enabled {
                 self.pending_source_drill = Some(self.source_drill(row_key, col_key));
             }
             return;
         }
         self.pending_drill_down = Some(self.drill_down_filters(row_key, col_key));
+    }
+
+    /// Whether drills become a [`RowSourceDrill`] for the host instead of
+    /// grid filters: over a row source, or while the user cannot be taken
+    /// to the Grid tab.
+    fn drills_go_to_host(&self) -> bool {
+        self.row_source.is_some() || self.drill_to_host
     }
 
     /// The rows behind `(row_key, col_key)` as a test over full rows: the
@@ -1536,7 +1558,7 @@ impl PivotState {
             Some(provider) => provider.menu_items(&request),
             None => PivotMenuItem::standard_items(&request.target),
         };
-        if self.row_source.is_some() && !self.source_drill_enabled {
+        if self.drills_go_to_host() && !self.source_drill_enabled {
             drop_show_source_rows(&mut items);
         }
         if items.is_empty() {
@@ -1559,7 +1581,7 @@ impl PivotState {
     pub(crate) fn execute_menu_action(&mut self, id: &str, menu: PivotMenu, cx: &mut App) {
         match id {
             PIVOT_ACTION_SHOW_SOURCE_ROWS => {
-                if self.row_source.is_some() {
+                if self.drills_go_to_host() {
                     let (row_key, col_key) = menu.keys;
                     self.queue_drill(row_key, col_key);
                 } else {
