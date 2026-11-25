@@ -5,6 +5,11 @@ All notable changes to `sqlly-datatable` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.0.0] - 2026-11-25
+
+### Changed
+- **GPUI Kit 0.11.** The grid now builds against `gpui-pre` 0.3.14 and `gpui-component` / `gpui-kit-assets` 0.11.0 (from 0.3.11 and 0.9.0). No grid API changed, but hosts must move to the same `gpui-pre` and `gpui-component` versions, since `gpui-component` pins `gpui-pre` exactly. Other dependencies were refreshed to their latest compatible releases.
+
 ## [11.2.0] - 2026-11-19
 
 ### Added
