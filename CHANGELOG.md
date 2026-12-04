@@ -5,6 +5,11 @@ All notable changes to `sqlly-datatable` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [13.0.1] - 2026-12-04
+
+### Fixed
+- The 13.0.0 tag failed CI: Rust 1.100's clippy (the CI toolchain) denies a range loop in `copy_selection` that 1.98's clippy accepts. No behavior change.
+
 ## [13.0.0] - 2026-12-04
 
 A performance and correctness release. No public item was removed and no signature changed; it is a major release because several behaviors that hosts can observe changed (listed under **Changed**). Measured on the included benchmark suite (`cargo bench -p sqlly-datatable`) with 200,000 rows: a regex column filter went from 14.5 s to 3.7 ms, a "contains" filter re-filter from 17.6 ms to 0.87 ms, sorting a text column from 17.4 ms to 5.2 ms, grid-wide search from 371 ms to 48 ms, and appending 1,000 rows from 32.6 µs to 4.1 µs. A 200,000-row grid holds 41.8 MB instead of 94.7 MB.
