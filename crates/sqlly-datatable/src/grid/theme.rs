@@ -83,6 +83,60 @@ impl Default for GridTheme {
     }
 }
 
+impl GridTheme {
+    /// Every color in the theme, in declaration order. Used to fingerprint
+    /// the theme for paint caches.
+    #[must_use]
+    pub(crate) fn colors(&self) -> [Hsla; 29] {
+        [
+            self.bg,
+            self.header_bg,
+            self.filter_bg,
+            self.filter_active_bg,
+            self.row_header_bg,
+            self.selection_bg,
+            self.alt_row_bg,
+            self.grid_line,
+            self.header_fg,
+            self.text_fg,
+            self.negative_fg,
+            self.sort_indicator,
+            self.filter_cursor,
+            self.menu_bg,
+            self.menu_hover_bg,
+            self.menu_fg,
+            self.muted_text,
+            self.null_fg,
+            self.null_bg,
+            self.pivot_group_bg,
+            self.pivot_subtotal_bg,
+            self.pivot_grand_total_bg,
+            self.pivot_total_fg,
+            self.pivot_drop_zone_bg,
+            self.pivot_drop_zone_active_bg,
+            self.pivot_chip_bg,
+            self.pivot_chip_fg,
+            self.scrollbar_thumb,
+            self.overlay_scrim,
+        ]
+    }
+
+    /// Fill behind a cell matching the grid-wide search. Deliberately the
+    /// same translucent amber in every theme: the universal "find" color,
+    /// legible over both light and dark surfaces.
+    #[must_use]
+    pub(crate) fn search_match_highlight(&self) -> Hsla {
+        hsla(0.14, 0.90, 0.55, 0.38)
+    }
+
+    /// Fill behind the focused search match (stronger than
+    /// [`Self::search_match_highlight`]).
+    #[must_use]
+    pub(crate) fn search_active_highlight(&self) -> Hsla {
+        hsla(0.09, 0.95, 0.55, 0.60)
+    }
+}
+
 fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
     Hsla { h, s, l, a }
 }

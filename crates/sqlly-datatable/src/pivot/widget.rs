@@ -163,19 +163,26 @@ impl Render for PivotGrid {
                     });
                 },
             )
+            // Pointer, wheel, and key events only re-render (the grid, the
+            // sidebar, and the host all observe this state) when something
+            // visible changed — like the flat grid's
+            // `handle_mouse_move_repaints`.
             .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
                 state_move.update(cx, |s, cx| {
                     let rel = to_grid_relative(event.position, s.bounds.origin);
-                    s.handle_mouse_move(rel, event.pressed_button == Some(MouseButton::Left));
-                    cx.notify();
+                    let left_down = event.pressed_button == Some(MouseButton::Left);
+                    if s.handle_mouse_move_repaints(rel, left_down) {
+                        cx.notify();
+                    }
                 });
             })
             .on_mouse_up(
                 MouseButton::Left,
                 move |_event: &MouseUpEvent, _window, cx| {
                     state_up.update(cx, |s, cx| {
-                        s.handle_mouse_up();
-                        cx.notify();
+                        if s.handle_mouse_up_repaints() {
+                            cx.notify();
+                        }
                     });
                 },
             )
@@ -184,18 +191,20 @@ impl Render for PivotGrid {
                     let line_h = px(s.row_height);
                     let delta = event.delta.pixel_delta(line_h);
                     let precise = matches!(event.delta, gpui::ScrollDelta::Pixels(_));
-                    s.handle_wheel(
+                    if s.handle_wheel_repaints(
                         (f32::from(delta.x), f32::from(delta.y)),
                         precise,
                         event.touch_phase,
-                    );
-                    cx.notify();
+                    ) {
+                        cx.notify();
+                    }
                 });
             })
             .on_key_down(move |event: &KeyDownEvent, _window, cx| {
                 state_key.update(cx, |s, cx| {
-                    s.handle_key(&event.keystroke, cx);
-                    cx.notify();
+                    if s.handle_key_repaints(&event.keystroke, cx) {
+                        cx.notify();
+                    }
                 });
             })
             .children(status.map(|text| scan_status_pill(text, &status_theme)))

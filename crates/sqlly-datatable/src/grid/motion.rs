@@ -23,7 +23,7 @@
 //! # Opting out
 //!
 //! All motion routes through the `animations` flag ([`crate::GridConfig`],
-//! mirrored onto [`crate::pivot::PivotState`]). GPUI 0.2 exposes no OS
+//! mirrored onto [`crate::pivot::PivotState`]). GPUI exposes no OS
 //! reduce-motion signal, so this flag *is* the accessibility control: a host
 //! that honors a system "reduce motion" preference sets it to `false` and every
 //! surface falls back to an instant appear, with zero other changes.

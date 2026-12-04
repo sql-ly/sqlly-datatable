@@ -1,7 +1,6 @@
 //! `GridState` plus the GPUI widget, paint functions, and helpers that swing
-//! between them. The flat public re-exports below keep existing consumers of
-//! the 0.1.x API working; new code should prefer importing from the canonical
-//! `crate::grid::*` paths.
+//! between them. The flat re-exports below let consumers write
+//! `sqlly_datatable::grid::GridState` without mapping the internal split.
 
 pub mod chrome;
 pub mod context_menu;

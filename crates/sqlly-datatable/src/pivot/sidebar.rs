@@ -398,7 +398,7 @@ impl PivotSidebar {
                         cx.stop_propagation();
                         state_remove.update(cx, |s, cx| {
                             s.config.remove_field(field);
-                            s.recompute();
+                            s.recompute_in_background();
                             cx.notify();
                         });
                     }),
@@ -417,7 +417,7 @@ impl PivotSidebar {
                     state_drop.update(cx, |s, cx| {
                         let index = s.config.fields_in(zone).iter().position(|&f| f == field);
                         s.config.move_field(dragged_field, zone, index);
-                        s.recompute();
+                        s.recompute_in_background();
                         cx.notify();
                     });
                 })
@@ -579,7 +579,7 @@ impl PivotSidebar {
                         let dragged_field = dragged.field;
                         state_drop.update(cx, |s, cx| {
                             s.config.move_field(dragged_field, zone, None);
-                            s.recompute();
+                            s.recompute_in_background();
                             cx.notify();
                         });
                     })
@@ -687,7 +687,7 @@ impl PivotSidebar {
                         cx.stop_propagation();
                         state_remove.update(cx, |s, cx| {
                             s.config.remove_field(field);
-                            s.recompute();
+                            s.recompute_in_background();
                             cx.notify();
                         });
                     }),
@@ -746,7 +746,7 @@ impl PivotSidebar {
                             state_pick.update(cx, |s, cx| {
                                 s.config.aggregation = func;
                                 s.agg_menu_open = false;
-                                s.recompute();
+                                s.recompute_in_background();
                                 cx.notify();
                             });
                         })
@@ -763,9 +763,13 @@ impl PivotSidebar {
             .into_any_element()
     }
 
-    /// A labelled checkbox row bound to one totals option.
+    /// A labelled checkbox row bound to one presentation option. `id` is a
+    /// stable, non-localized element id; `apply` toggles the option (the
+    /// `PivotState::set_*` presentation setters only re-flatten, no engine
+    /// recompute).
     fn option_row(
         state: &Entity<PivotState>,
+        id: &'static str,
         label: String,
         checked: bool,
         apply: impl Fn(&mut PivotState) + 'static,
@@ -776,7 +780,7 @@ impl PivotSidebar {
         let hover_bg = theme.menu_hover_bg;
         let boxed = crate::grid::checkbox(checked, &theme);
         div()
-            .id(SharedString::from(format!("pivot-option-{label}")))
+            .id(id)
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -792,16 +796,16 @@ impl PivotSidebar {
             .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
                 state_toggle.update(cx, |s, cx| {
                     apply(s);
-                    s.recompute();
                     cx.notify();
                 });
             })
             .into_any_element()
     }
 
-    /// Small inline text button.
+    /// Small inline text button. `id` is a stable, non-localized element id.
     fn text_button(
         state: &Entity<PivotState>,
+        id: &'static str,
         label: String,
         apply: impl Fn(&mut PivotState, &mut App) + 'static,
         cx: &App,
@@ -810,7 +814,7 @@ impl PivotSidebar {
         let state_btn = state.clone();
         let hover_bg = theme.menu_hover_bg;
         div()
-            .id(SharedString::from(format!("pivot-button-{label}")))
+            .id(id)
             .px(px(10.0))
             .py(px(4.0))
             .rounded(px(4.0))
@@ -902,6 +906,22 @@ impl PivotSidebar {
             );
         }
         let truncated = popover.rows.len() > FILTER_POPOVER_MAX_ROWS;
+        // Say how many values exist, not just that some are hidden. A row
+        // source's checklist is itself capped while scanning, so its total
+        // is a lower bound ("200 of 10000+").
+        let total_capped = s.has_row_source()
+            && popover.rows.len() >= crate::pivot::state::MAX_SCANNED_FILTER_VALUES;
+        let shown_of_total = crate::localization::format(
+            if total_capped {
+                "datatable.grid.search.position_truncated"
+            } else {
+                "datatable.grid.search.position"
+            },
+            &[
+                ("current", &FILTER_POPOVER_MAX_ROWS.to_string()),
+                ("total", &popover.rows.len().to_string()),
+            ],
+        );
 
         let state_clear = state.clone();
         let state_close = state.clone();
@@ -986,12 +1006,16 @@ impl PivotSidebar {
                     .children(value_rows)
                     .children(truncated.then(|| {
                         div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(6.0))
                             .text_color(theme.muted_text)
                             .text_size(px(11.0))
                             .child(crate::localization::format(
                                 "datatable.pivot.sidebar.filter_first_values",
                                 &[("count", &FILTER_POPOVER_MAX_ROWS.to_string())],
                             ))
+                            .child(shown_of_total)
                     })),
             )
             .child(buttons);
@@ -1358,9 +1382,10 @@ impl Render for PivotSidebar {
             )
             .child(Self::option_row(
                 &self.state,
+                "pivot-option-flat-rows",
                 crate::localization::text("datatable.pivot.sidebar.flat_rows"),
                 config.flat_rows,
-                |s| s.config.flat_rows = !s.config.flat_rows,
+                |s| s.set_flat_rows(!s.config.flat_rows),
                 cx,
             ))
             .child(
@@ -1373,30 +1398,34 @@ impl Render for PivotSidebar {
             )
             .child(Self::option_row(
                 &self.state,
+                "pivot-option-row-subtotals",
                 crate::localization::text("datatable.pivot.sidebar.row_subtotals"),
                 config.show_row_subtotals,
-                |s| s.config.show_row_subtotals = !s.config.show_row_subtotals,
+                |s| s.set_show_row_subtotals(!s.config.show_row_subtotals),
                 cx,
             ))
             .child(Self::option_row(
                 &self.state,
+                "pivot-option-column-subtotals",
                 crate::localization::text("datatable.pivot.sidebar.column_subtotals"),
                 config.show_column_subtotals,
-                |s| s.config.show_column_subtotals = !s.config.show_column_subtotals,
+                |s| s.set_show_column_subtotals(!s.config.show_column_subtotals),
                 cx,
             ))
             .child(Self::option_row(
                 &self.state,
+                "pivot-option-grand-total-row",
                 crate::localization::text("datatable.pivot.sidebar.grand_total_row"),
                 config.show_row_grand_total,
-                |s| s.config.show_row_grand_total = !s.config.show_row_grand_total,
+                |s| s.set_show_row_grand_total(!s.config.show_row_grand_total),
                 cx,
             ))
             .child(Self::option_row(
                 &self.state,
+                "pivot-option-grand-total-column",
                 crate::localization::text("datatable.pivot.sidebar.grand_total_column"),
                 config.show_column_grand_total,
-                |s| s.config.show_column_grand_total = !s.config.show_column_grand_total,
+                |s| s.set_show_column_grand_total(!s.config.show_column_grand_total),
                 cx,
             ));
 
@@ -1418,12 +1447,14 @@ impl Render for PivotSidebar {
                     .gap(px(4.0))
                     .child(Self::text_button(
                         &self.state,
+                        "pivot-button-expand-rows",
                         crate::localization::text("datatable.pivot.sidebar.expand_rows"),
                         |s, _| s.expand_all_rows(),
                         cx,
                     ))
                     .child(Self::text_button(
                         &self.state,
+                        "pivot-button-collapse-rows",
                         crate::localization::text("datatable.pivot.sidebar.collapse_rows"),
                         |s, _| s.collapse_all_rows(),
                         cx,
@@ -1435,12 +1466,14 @@ impl Render for PivotSidebar {
                     .gap(px(4.0))
                     .child(Self::text_button(
                         &self.state,
+                        "pivot-button-expand-columns",
                         crate::localization::text("datatable.pivot.sidebar.expand_columns"),
                         |s, _| s.expand_all_cols(),
                         cx,
                     ))
                     .child(Self::text_button(
                         &self.state,
+                        "pivot-button-collapse-columns",
                         crate::localization::text("datatable.pivot.sidebar.collapse_columns"),
                         |s, _| s.collapse_all_cols(),
                         cx,
@@ -1456,6 +1489,7 @@ impl Render for PivotSidebar {
             )
             .child(Self::text_button(
                 &self.state,
+                "pivot-button-copy-csv",
                 crate::localization::text("datatable.pivot.sidebar.copy_csv"),
                 |s, cx| {
                     let csv = s.to_csv();

@@ -1,11 +1,13 @@
-//! SVG export: render a [`ChartPaint`] as a standalone SVG document
-//! mirroring the canvas painter's geometry.
+//! SVG export: render a [`ChartPaint`] as a standalone SVG document laid
+//! out exactly like the canvas (the chart layout module).
 
 use gpui::Hsla;
 
+use crate::grid::paint::default_char_width;
+
 use super::config::ChartKind;
-use super::model::format_tick;
-use super::paint::{category_color, ChartPaint};
+use super::layout::{slices, Area, CartesianLayout, RadialLayout};
+use super::paint::ChartPaint;
 
 /// `color` as an `#rrggbb` hex string (alpha is reported separately via the
 /// `*-opacity` attributes).
@@ -45,31 +47,43 @@ fn svg_stroke(color: Hsla) -> String {
     }
 }
 
+/// `text` escaped for XML character data and attribute values. Characters
+/// XML 1.0 cannot carry at all (control characters other than tab, newline
+/// and carriage return, and the non-characters U+FFFE/U+FFFF) are dropped: one in a category label would
+/// otherwise make the whole document unparseable.
 fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
-/// Render `paint` as a standalone SVG document mirroring the canvas
-/// painter's geometry — marks, gridlines, tick labels, thinned category
-/// labels — plus the legend (rendered as UI above the canvas on screen) as a
-/// top band. Colors come straight from the paint struct's theme-resolved
-/// `Hsla`s.
+/// Render `paint` as a standalone SVG document with the canvas painter's
+/// geometry (the chart layout module) — marks, gridlines, tick labels, thinned
+/// category labels — plus the legend (rendered as UI above the canvas on
+/// screen) as a top band. Colors come straight from the paint struct's
+/// theme-resolved `Hsla`s.
 ///
-/// Deliberate approximation: with no text shaper available, label widths are
-/// estimated at 0.6 × font size per character, so gutters and legend spacing
-/// can differ a few pixels from the on-screen canvas; category labels are
-/// thinned like the canvas but not truncated (SVG text may overhang its
+/// Deliberate approximation: with no text shaper available, legend label
+/// widths are estimated from the grid font's advance width; category labels
+/// are thinned like the canvas but not truncated (SVG text may overhang its
 /// slot slightly).
 #[must_use]
 pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
     use std::fmt::Write as _;
     let p = paint;
     let fs = p.font_size;
-    let tick_fs = fs * 0.85;
-    let char_w = tick_fs * 0.6;
+    let tick_fs = p.tick_font_size();
+    let char_w = default_char_width(tick_fs);
     let mut svg = String::new();
     let _ = write!(
         svg,
@@ -83,19 +97,12 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
     );
 
     // Legend band: series swatches (category swatches for radial kinds).
-    let radial = matches!(p.kind, ChartKind::Pie | ChartKind::Donut);
+    let radial = p.is_radial();
     let legend: Vec<(&str, Hsla)> = if radial {
         p.categories
             .iter()
             .enumerate()
-            .map(|(i, category)| {
-                let color = p
-                    .slice_colors
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| category_color(&p.theme, i));
-                (category.as_str(), color)
-            })
+            .map(|(i, category)| (category.as_str(), p.slice_color(i)))
             .collect()
     } else {
         p.series
@@ -123,36 +130,23 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
         lx += 14.0 + name.chars().count() as f32 * char_w + 14.0;
     }
 
+    // The plot fills the area below the legend band.
+    let area = Area::new(0.0, legend_h, width, height - legend_h);
     if radial {
-        svg_radial_marks(p, width, height, legend_h, &mut svg);
+        svg_radial_marks(p, area, &mut svg);
         svg.push_str("</svg>");
         return svg;
     }
-
+    let Some(layout) = CartesianLayout::new(p, area) else {
+        svg.push_str("</svg>");
+        return svg;
+    };
     let n = p.categories.len();
-    let n_series = p.series.len();
-    let ticks = p.axis.ticks();
-    let widest_tick = ticks
-        .iter()
-        .map(|t| format_tick(*t).chars().count())
-        .max()
-        .unwrap_or(1) as f32
-        * char_w;
-    let left = widest_tick + 14.0;
-    let right = 10.0;
-    let top = legend_h + 8.0;
-    let bottom = fs * 1.4 + 8.0;
-    let plot_w = width - left - right;
-    let plot_h = height - top - bottom;
-    if plot_w < 20.0 || plot_h < 20.0 || n == 0 || n_series == 0 {
-        svg.push_str("</svg>");
-        return svg;
-    }
-    let y_of = |v: f64| top + plot_h * (1.0 - p.axis.fraction(v) as f32);
+    let (left, plot_w) = (layout.x0, layout.plot_w);
 
     // Gridlines + right-aligned tick labels.
-    for t in &ticks {
-        let y = y_of(*t);
+    for t in p.axis.ticks() {
+        let y = layout.y_of(t);
         let _ = write!(
             svg,
             "<line x1=\"{left:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" {} stroke-width=\"1\"/>",
@@ -165,46 +159,28 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
             left - 6.0,
             y + tick_fs * 0.35,
             svg_fill(p.text_dim),
-            xml_escape(&format_tick(*t))
+            xml_escape(&p.axis.tick_label(t))
         );
     }
 
-    let cat_w = plot_w / n as f32;
-    let x_center = |ci: usize| left + (ci as f32 + 0.5) * cat_w;
     match p.kind {
         ChartKind::Bar | ChartKind::Histogram => {
-            let baseline = y_of(0.0);
-            let band = if p.kind == ChartKind::Histogram {
-                cat_w.max(1.0)
-            } else {
-                (cat_w * 0.72).max(1.0)
-            };
-            let bar_w = (band / n_series as f32).max(1.0);
             for ci in 0..n {
-                let group_x = left + ci as f32 * cat_w + (cat_w - band) / 2.0;
                 for (si, series) in p.series.iter().enumerate() {
                     let Some(v) = series.values.get(ci).copied().flatten() else {
                         continue;
                     };
-                    let yv = y_of(v);
-                    let (bar_y, bar_h) = if yv <= baseline {
-                        (yv, baseline - yv)
-                    } else {
-                        (baseline, yv - baseline)
-                    };
+                    let (x, y, w, h) = layout.bar(ci, si, v);
                     let _ = write!(
                         svg,
-                        "<rect x=\"{:.1}\" y=\"{bar_y:.1}\" width=\"{:.1}\" height=\"{:.1}\" {}/>",
-                        group_x + si as f32 * bar_w,
-                        (bar_w - 1.0).max(1.0),
-                        bar_h.max(1.0),
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" {}/>",
                         svg_fill(series.color)
                     );
                 }
             }
         }
         ChartKind::Line | ChartKind::Area => {
-            let baseline = y_of(0.0);
+            let baseline = layout.y_of(0.0);
             for series in &p.series {
                 let color = series.color;
                 let mut run: Vec<(f32, f32)> = Vec::new();
@@ -240,7 +216,7 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
                 };
                 for ci in 0..n {
                     match series.values.get(ci).copied().flatten() {
-                        Some(v) => run.push((x_center(ci), y_of(v))),
+                        Some(v) => run.push((layout.x_center(ci), layout.y_of(v))),
                         None => flush(&mut run, &mut svg),
                     }
                 }
@@ -254,26 +230,25 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
                         let _ = write!(
                             svg,
                             "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"6\" height=\"6\" {}/>",
-                            x_center(ci) - 3.0,
-                            y_of(value) - 3.0,
+                            layout.x_center(ci) - 3.0,
+                            layout.y_of(value) - 3.0,
                             svg_fill(series.color)
                         );
                     }
                 }
             }
         }
-        ChartKind::Pie | ChartKind::Donut => unreachable!("radial charts return before axes"),
+        // Laid out radially above.
+        ChartKind::Pie | ChartKind::Donut => {}
     }
 
     // Category labels, thinned like the canvas.
-    let label_y = top + plot_h + 5.0 + tick_fs;
-    let min_label_w = 56.0f32;
-    let step = ((min_label_w / cat_w).ceil() as usize).max(1);
-    for ci in (0..n).step_by(step) {
+    let label_y = layout.label_y() + tick_fs;
+    for ci in (0..n).step_by(layout.label_step()) {
         let _ = write!(
             svg,
             "<text x=\"{:.1}\" y=\"{label_y:.1}\" text-anchor=\"middle\" font-size=\"{tick_fs:.1}\" {}>{}</text>",
-            x_center(ci),
+            layout.x_center(ci),
             svg_fill(p.text_dim),
             xml_escape(&p.categories[ci])
         );
@@ -283,75 +258,110 @@ pub fn chart_svg(paint: &ChartPaint, width: f32, height: f32) -> String {
     svg
 }
 
-/// Pie/donut wedges into `svg`, mirroring the canvas radial painter's
-/// polygon sampling within the area below the legend band.
-fn svg_radial_marks(p: &ChartPaint, width: f32, height: f32, legend_h: f32, svg: &mut String) {
+/// Pie/donut wedges into `svg`, the same polygons the canvas fills.
+fn svg_radial_marks(p: &ChartPaint, area: Area, svg: &mut String) {
     use std::fmt::Write as _;
     let Some(values) = p.series.first().map(|series| &series.values) else {
         return;
     };
-    let total: f64 = values
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|value| *value > 0.0)
-        .sum();
-    if total <= 0.0 {
-        return;
-    }
-    let center_x = width / 2.0;
-    let center_y = legend_h + (height - legend_h) / 2.0;
-    let outer = (width.min(height - legend_h) * 0.4).max(1.0);
-    let inner = if p.kind == ChartKind::Donut {
-        outer * 0.56
-    } else {
-        0.0
-    };
-    let mut start = -std::f32::consts::FRAC_PI_2;
-    for (index, value) in values.iter().enumerate() {
-        let value = value.unwrap_or(0.0).max(0.0);
-        if value == 0.0 {
-            continue;
-        }
-        let sweep = (value / total) as f32 * std::f32::consts::TAU;
-        let end = start + sweep;
-        let steps = ((sweep / std::f32::consts::TAU * 96.0).ceil() as usize).clamp(2, 96);
-        let mut d = if inner == 0.0 {
-            format!("M{center_x:.1} {center_y:.1}")
-        } else {
-            format!(
-                "M{:.1} {:.1}",
-                center_x + inner * start.cos(),
-                center_y + inner * start.sin()
-            )
-        };
-        for step in 0..=steps {
-            let angle = start + sweep * step as f32 / steps as f32;
-            let _ = write!(
-                d,
-                " L{:.1} {:.1}",
-                center_x + outer * angle.cos(),
-                center_y + outer * angle.sin()
-            );
-        }
-        if inner > 0.0 {
-            for step in (0..=steps).rev() {
-                let angle = start + sweep * step as f32 / steps as f32;
-                let _ = write!(
-                    d,
-                    " L{:.1} {:.1}",
-                    center_x + inner * angle.cos(),
-                    center_y + inner * angle.sin()
-                );
-            }
+    let layout = RadialLayout::new(p.kind, area);
+    for slice in slices(values) {
+        let mut d = String::new();
+        for (i, (x, y)) in layout.outline(slice).into_iter().enumerate() {
+            let _ = write!(d, "{}{x:.1} {y:.1}", if i == 0 { "M" } else { " L" });
         }
         d.push_str(" Z");
-        let color = p
-            .slice_colors
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| category_color(&p.theme, index));
-        let _ = write!(svg, "<path d=\"{d}\" {}/>", svg_fill(color));
-        start = end;
+        let _ = write!(
+            svg,
+            "<path d=\"{d}\" {}/>",
+            svg_fill(p.slice_color(slice.index))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn xml_escape_drops_characters_xml_cannot_hold() {
+        assert_eq!(xml_escape("a<b>&\"c\""), "a&lt;b&gt;&amp;&quot;c&quot;");
+        assert_eq!(xml_escape("bell\u{7}\u{0}nul\u{1b}"), "bellnul");
+        assert_eq!(xml_escape("tab\tnl\ncr\r"), "tab\tnl\ncr\r");
+        assert_eq!(xml_escape("x\u{FFFE}\u{FFFF}y"), "xy");
+        assert_eq!(xml_escape("ünïcødé ✓"), "ünïcødé ✓");
+    }
+
+    #[test]
+    fn export_hit_test_and_canvas_share_one_layout() {
+        use crate::chart::paint::PaintSeries;
+        let theme = crate::grid::theme::GridTheme::default();
+        let series = |name: &str, values: Vec<Option<f64>>| PaintSeries {
+            name: name.into(),
+            color: theme.sort_indicator,
+            values,
+        };
+        let paint = ChartPaint::new(
+            ChartKind::Bar,
+            vec!["a".into(), "b".into(), "c".into()],
+            vec![
+                series("x", vec![Some(1.0), Some(5.0), Some(3.0)]),
+                series("y", vec![Some(2.0), Some(4.0), None]),
+            ],
+            Vec::new(),
+            Vec::new(),
+            &theme,
+            14.0,
+        );
+        let (width, height) = (600.0, 400.0);
+        let svg = chart_svg(&paint, width, height);
+        let legend_h = paint.font_size * 1.6 + 6.0;
+        let layout =
+            CartesianLayout::new(&paint, Area::new(0.0, legend_h, width, height - legend_h))
+                .expect("room to plot");
+        let (x, y, w, h) = layout.bar(1, 1, 4.0);
+        assert!(
+            svg.contains(&format!(
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\""
+            )),
+            "the export draws the bar where the layout puts it"
+        );
+        // The canvas lays out (and hit tests) the same plot in its own
+        // bounds; the bar's center answers with its category and series.
+        let hit = paint.hit_test(
+            width,
+            height - legend_h,
+            x + w / 2.0,
+            y + h / 2.0 - legend_h,
+        );
+        assert_eq!(hit, Some((1, Some(1))));
+    }
+
+    #[test]
+    fn inconsistent_public_histogram_bins_never_panic() {
+        use crate::chart::model::HistogramBins;
+        let theme = crate::grid::theme::GridTheme::default();
+        for bins in [
+            HistogramBins {
+                edges: vec![0.0],
+                counts: vec![3, 4, 5],
+            },
+            HistogramBins {
+                edges: Vec::new(),
+                counts: vec![1],
+            },
+            HistogramBins {
+                edges: vec![0.0, 1.0, 2.0, 3.0],
+                counts: Vec::new(),
+            },
+        ] {
+            assert_eq!(bins.bin_for(2.5), 0);
+            let paint = ChartPaint::from_histogram("v", &bins, &theme, 14.0);
+            let svg = chart_svg(&paint, 300.0, 200.0);
+            assert!(svg.ends_with("</svg>"));
+            let _ = paint.hit_test(300.0, 200.0, 150.0, 100.0);
+        }
     }
 }

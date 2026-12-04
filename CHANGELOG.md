@@ -5,6 +5,44 @@ All notable changes to `sqlly-datatable` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [13.0.0] - 2026-12-04
+
+A performance and correctness release. No public item was removed and no signature changed; it is a major release because several behaviors that hosts can observe changed (listed under **Changed**). Measured on the included benchmark suite (`cargo bench -p sqlly-datatable`) with 200,000 rows: a regex column filter went from 14.5 s to 3.7 ms, a "contains" filter re-filter from 17.6 ms to 0.87 ms, sorting a text column from 17.4 ms to 5.2 ms, grid-wide search from 371 ms to 48 ms, and appending 1,000 rows from 32.6 µs to 4.1 µs. A 200,000-row grid holds 41.8 MB instead of 94.7 MB.
+
+### Added
+- `filter::CompiledFilter` and `filter::FilterScratch`: a column filter prepared once (regex compiled, operand lower-cased) for evaluation over many cells. `cell_passes_filter` keeps working for one-off checks.
+- `format::format_cell_into`, which formats into a caller-owned buffer, so a scan over many cells allocates nothing per cell.
+- `chart::model::format_tick_step` and `AxisScale::tick_label`, which keep enough decimals for neighboring ticks to stay distinct; `HistogramBins::bin_width`.
+- `PivotState::recompute_in_background` and `BACKGROUND_PIVOT_MIN_ROWS`: interactive pivot changes on sources over 50,000 rows run on the background executor with the usual progress label. `PivotState::recompute` and `set_source` stay synchronous, so a host that reads the result right away still sees it. The chart tab does the same for its own controls and while on screen; `ChartState::new`, `set_source` and `set_config` stay synchronous.
+- A criterion benchmark suite (`benches/grid.rs`) and regression tests for every fix below.
+
+### Changed
+- **Painting.** The grid canvas now builds each frame in prepaint straight from the grid's rows, visiting only the visible rows and columns. Finished cell text (formatted, labeled, styled, shaped) is kept across frames and rebuilt only when the value, column width, or a shared input (theme, font, formats, conditional rules, translator) changes, so a steady scroll formats and shapes nothing.
+- **Memory.** Rows are stored once. The second full copy the grid kept for paint is gone; the pivot and chart tabs share one snapshot, built when they first need it and dropped when the rows change. Cells are 24 bytes instead of 32 (`ExactDecimal` is now a single pointer). Ungrouped grids no longer store a per-row display mapping.
+- **Streaming appends** no longer copy existing rows, scan only the new rows for an active search, and fold only the new values into conditional-format statistics.
+- **Filtering and search** compile each filter once, format each cell into one reused buffer, and split large scans across CPU cores (on wasm they run on one thread). Re-applying an unchanged filter does nothing. On grids of 50,000 rows or more, a typed filter operand applies once typing pauses for 150 ms; Enter, Escape, and closing the panel apply it at once. Typing in the filter panel's value search no longer re-filters the grid.
+- **Pivot.** The engine formats each distinct value once and does one hash lookup per row, about 10× faster (500,000 rows: 431 ms → 41 ms for a decimal sum); results are identical to before. Subtotal, grand-total, and flat-row toggles only re-flatten. The pivot repaints only when hover, selection, or scroll actually changed, caches cell text across frames, and right-clicking without a host menu provider no longer scans the source to fill `PivotCellContext::source_row_indices` (it is empty in that case).
+- **Chart.** The paint model is cached instead of copied twice per frame; column classification runs once per source instead of on every sidebar render; an equal config, the click-to-navigate toggle, or switching among bar, line, area, pie, and donut over the same data no longer re-extracts; extraction allocates nothing per row and stops reading once the result cannot change (1,000,000 rows, bars in source order: 39 ms → 0.26 ms). Canvas, SVG export, and hit testing share one layout. Category ascending order compares raw values (9 before 10, dates chronologically). Date categories use the date format. Line downsampling keeps every series' extremes. For histograms, `ChartState::data` returns the bins.
+- **Search** covers only the displayed columns, in on-screen order.
+- `TruncationBehavior::Wrap` keeps the whole text (the cell clips what does not fit) instead of acting like `CutOff`.
+- Date patterns accept `%%` for a literal percent sign and are expanded in one pass.
+- Text conditional-formatting operands are stored lower-cased in `ResolvedConditionals`.
+- Background timers (edge scroll, scroll physics, header tooltip) hold weak handles, so a closed grid is freed immediately. The header tooltip waits exactly the remaining dwell instead of polling.
+- `grid/state.rs` and `grid/widget.rs` are split into focused submodules; public paths are unchanged.
+- The unused `smol` dependency is removed.
+
+### Fixed
+- Clicking "Copy SVG" or "Save SVG" in the chart sidebar panicked. The SVG file is now written off the UI thread.
+- Scrolling a cell into view (search, keyboard navigation) ignored column order, hidden columns, and frozen columns, so a reordered column was never scrolled to.
+- Decimals beyond 2^53 painted digits that were never in the data (`12345678901234500000` showed as `12345678901234499584`).
+- Sorting pivot rows by a column could sort by a different column, or silently stop, after any recompute; the sort now follows its column or clears.
+- The grid quit the host application on Cmd-Q. Application shortcuts are left to the host (the sample app binds its own).
+- Chart axis ticks closer together than 0.001 of their unit printed identical labels (every tick from 1,000,000 to 1,000,400 read "1M").
+- Filter dates such as 2024-02-31 were accepted; extreme timestamps or time-zone offsets could overflow.
+- Title case collapsed runs of whitespace; an empty replacement rule inserted its replacement between every character.
+- A cancelled background chart extraction could still be applied after it finished.
+- Pie and donut charts with every slice hidden drew nothing instead of explaining why; histograms reported a truncation note; SVG export kept control characters XML cannot hold; public `HistogramBins` with inconsistent fields could panic.
+
 ## [12.0.0] - 2026-11-25
 
 ### Changed

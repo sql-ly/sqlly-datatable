@@ -84,7 +84,7 @@
 //!
 //! See `crates/sqlly-datatable-sample` for a runnable demo.
 //!
-//! [GPUI]: https://github.com/zed-industries/gpui
+//! [GPUI]: https://www.gpui.rs
 
 // `missing_docs` is intentionally not enabled at the crate level. The public
 // surfaces documented here are stable; private internals will get docs as the
@@ -99,8 +99,10 @@ pub mod decimal;
 pub mod filter;
 pub mod font;
 pub mod format;
+mod fxhash;
 pub mod grid;
 pub mod localization;
+mod par;
 pub mod pivot;
 pub mod source;
 pub mod text_style;
@@ -141,7 +143,7 @@ pub use data::{
     compare_cells, sample_data, CellValue, Column, ColumnKind, GridData, GridDataError,
 };
 pub use decimal::ExactDecimal;
-pub use filter::{ColumnFilter, FilterPredicate, NumberOp, TextOp};
+pub use filter::{ColumnFilter, CompiledFilter, FilterPredicate, FilterScratch, NumberOp, TextOp};
 pub use font::{grid_font_family, set_grid_font_family};
 pub use grid::{
     BusyState, ColumnContext, ContextMenu, ContextMenuItem, ContextMenuProvider,

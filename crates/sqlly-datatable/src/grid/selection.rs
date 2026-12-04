@@ -160,7 +160,7 @@ pub fn screen_to_content(
 
 /// Translate an absolute window-space pointer into the grid's OWN coordinate
 /// frame by subtracting the grid's painted `bounds.origin`. Every pointer
-/// value the widget hands to [`GridState`] is normalized through this at the
+/// value the widget hands to [`crate::GridState`] is normalized through this at the
 /// event boundary, so all stored positions (`click_pos`, `drag_start`,
 /// `last_mouse_pos`, menu/prompt anchors) live in one consistent grid-relative
 /// frame regardless of where the widget is nested in the window. A grid at

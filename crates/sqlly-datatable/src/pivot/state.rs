@@ -10,6 +10,7 @@
 use crate::config::{KeyBindings, NumberFormat, ResolvedColumnFormat, TextAlignment};
 use crate::data::{compare_cells, CellValue, Column, ColumnKind};
 use crate::format::format_cell;
+use crate::fxhash::FxHashMap;
 use crate::grid::selection::{ScrollbarAxis, SortDirection};
 use crate::grid::state::{FilterValueRow, SCROLLBAR_SIZE};
 use crate::grid::theme::GridTheme;
@@ -20,13 +21,18 @@ use crate::pivot::context_menu::{
     PivotMenuTarget, PivotPathComponent, PIVOT_ACTION_COPY_CSV, PIVOT_ACTION_COPY_VALUE,
     PIVOT_ACTION_SHOW_SOURCE_ROWS,
 };
-use crate::pivot::engine::{compute_pivot, PivotBuilder, PivotNode, PivotResult, TOTAL_KEY};
+use crate::pivot::engine::{
+    compute_pivot, group_label, sort_canonical, sort_tree, PivotBuilder, PivotNode, PivotResult,
+    RawValueMap, NONE_CELL, TOTAL_KEY,
+};
 use crate::source::{
     progress_percent, scan_with_progress, RowSource, RowSourceDrill, RowSourceError, ScanControl,
 };
 
 use crate::grid::scroll_physics::{scroll_now, ScrollPhysics};
+use crate::pivot::paint::PivotPaintCache;
 use gpui::{px, App, Bounds, FocusHandle, Pixels, Point, ScrollHandle, Size, TouchPhase};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -236,6 +242,31 @@ pub const DEFAULT_PIVOT_SIDEBAR_WIDTH: f32 = 260.0;
 /// for the checklist; a field with more values lists the first ones seen.
 pub(crate) const MAX_SCANNED_FILTER_VALUES: usize = 10_000;
 
+/// In-memory sources with more rows than this pivot on the background
+/// executor (with the same progress label and generation guard as a
+/// [`RowSource`]) instead of blocking the UI thread; smaller ones compute
+/// inline so the result is readable right after [`PivotState::recompute`].
+pub const BACKGROUND_PIVOT_MIN_ROWS: usize = 50_000;
+
+/// The pivot's in-memory snapshot as a [`RowSource`], so a large source can
+/// be pivoted by the background scan machinery. Shares the grid's `Arc`.
+pub(crate) struct SharedRows(pub(crate) Arc<Vec<Vec<CellValue>>>);
+
+impl RowSource for SharedRows {
+    fn row_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn scan(&self, visit: &mut dyn FnMut(&[CellValue]) -> bool) -> Result<(), RowSourceError> {
+        for row in self.0.iter() {
+            if !visit(row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Distinct `(formatted label, raw value)` pairs per Filters-zone field, in
 /// first-seen order.
 type FilterValues = HashMap<usize, Vec<(String, CellValue)>>;
@@ -251,12 +282,16 @@ pub(crate) struct PivotScanJob {
     config: PivotConfig,
     formats: Vec<ResolvedColumnFormat>,
     filters: Vec<(usize, HashSet<String>)>,
+    /// Collect the Filters-zone checklist values while scanning. Only a
+    /// [`RowSource`] needs this; in-memory rows are listed directly.
+    collect_filter_values: bool,
 }
 
-/// What a finished background pivot produced.
+/// What a finished background pivot produced: the result plus, when the job
+/// collected them, the Filters-zone checklist values.
 pub(crate) struct PivotScanOutput {
     generation: u64,
-    outcome: Result<(PivotResult, FilterValues), RowSourceError>,
+    outcome: Result<(PivotResult, Option<FilterValues>), RowSourceError>,
 }
 
 impl PivotScanJob {
@@ -282,28 +317,21 @@ impl PivotScanJob {
         let _finish = FinishOnDrop(Arc::clone(&self.control));
         let active: Vec<(usize, &HashSet<String>)> =
             self.filters.iter().map(|(f, set)| (*f, set)).collect();
+        let mut filter = FilterTest::new(&active, &self.formats);
         let mut builder = PivotBuilder::new(&self.config, &self.formats);
-        let mut seen: HashMap<usize, HashSet<String>> = HashMap::new();
-        let mut values: FilterValues = HashMap::new();
+        let collect_fields: &[usize] = if self.collect_filter_values {
+            &self.config.filter_fields
+        } else {
+            &[]
+        };
+        let mut collector = FilterValueCollector::new(collect_fields, MAX_SCANNED_FILTER_VALUES);
         let complete = scan_with_progress(&*self.source, &self.control, 0, 1, &mut |row| {
-            for &field in &self.config.filter_fields {
-                let list = values.entry(field).or_default();
-                if list.len() >= MAX_SCANNED_FILTER_VALUES {
-                    continue;
-                }
-                let Some(fmt) = self.formats.get(field) else {
-                    continue;
-                };
-                let cell = row.get(field).unwrap_or(&CellValue::None);
-                let label = format_cell(cell, fmt).0;
-                if seen.entry(field).or_default().insert(label.clone()) {
-                    list.push((label, cell.clone()));
-                }
-            }
-            if passes_filters(row, &active, &self.formats) {
+            collector.visit(row, &self.formats);
+            if filter.passes(row) {
                 builder.ingest(row);
             }
         });
+        let values = self.collect_filter_values.then(|| collector.finish());
         let outcome = match complete {
             Ok(true) => Ok((builder.finish(&self.columns), values)),
             Ok(false) => return None,
@@ -326,20 +354,123 @@ impl Drop for FinishOnDrop {
     }
 }
 
-/// Whether `row` passes every active Filters-zone filter: its formatted
-/// value in each filtered field is in that field's allow-list.
-fn passes_filters(
-    row: &[CellValue],
-    active: &[(usize, &HashSet<String>)],
-    formats: &[ResolvedColumnFormat],
-) -> bool {
-    active.iter().all(|(field, allowed)| {
-        let Some(fmt) = formats.get(*field) else {
-            return false;
-        };
-        let cell = row.get(*field).unwrap_or(&CellValue::None);
-        allowed.contains(&format_cell(cell, fmt).0)
-    })
+/// Whether rows pass every active Filters-zone filter: a row's formatted
+/// value in each filtered field must be in that field's allow-list. Each
+/// field's verdict is memoized per distinct raw value, so a scan formats
+/// every distinct value once rather than once per row.
+struct FilterTest<'a> {
+    fields: Vec<(usize, Option<&'a ResolvedColumnFormat>, &'a HashSet<String>)>,
+    memo: Vec<RawValueMap<bool>>,
+}
+
+impl<'a> FilterTest<'a> {
+    fn new(active: &[(usize, &'a HashSet<String>)], formats: &'a [ResolvedColumnFormat]) -> Self {
+        Self {
+            fields: active
+                .iter()
+                .map(|&(field, allowed)| (field, formats.get(field), allowed))
+                .collect(),
+            memo: active.iter().map(|_| RawValueMap::new()).collect(),
+        }
+    }
+
+    fn passes(&mut self, row: &[CellValue]) -> bool {
+        self.fields
+            .iter()
+            .zip(&mut self.memo)
+            .all(|(&(field, fmt, allowed), memo)| {
+                let Some(fmt) = fmt else {
+                    return false;
+                };
+                let cell = row.get(field).unwrap_or(&NONE_CELL);
+                memo.get_or_insert_with(cell, || allowed.contains(&format_cell(cell, fmt).0))
+            })
+    }
+}
+
+/// Matches rows against grouping-path constraints (`(field, label)` pairs)
+/// with the engine's labeling rule: null cells take the blank label,
+/// everything else its formatted value. Memoized per distinct raw value.
+struct PathTest<'a> {
+    constraints: &'a [(usize, String)],
+    formats: &'a [ResolvedColumnFormat],
+    blank_label: &'a str,
+    memo: Vec<RawValueMap<bool>>,
+}
+
+impl<'a> PathTest<'a> {
+    fn new(
+        constraints: &'a [(usize, String)],
+        formats: &'a [ResolvedColumnFormat],
+        blank_label: &'a str,
+    ) -> Self {
+        Self {
+            constraints,
+            formats,
+            blank_label,
+            memo: constraints.iter().map(|_| RawValueMap::new()).collect(),
+        }
+    }
+
+    fn matches(&mut self, row: &[CellValue]) -> bool {
+        let (formats, blank_label) = (self.formats, self.blank_label);
+        self.constraints
+            .iter()
+            .zip(&mut self.memo)
+            .all(|((field, label), memo)| {
+                let cell = row.get(*field).unwrap_or(&NONE_CELL);
+                memo.get_or_insert_with(cell, || {
+                    group_label(cell, formats.get(*field), blank_label) == *label
+                })
+            })
+    }
+}
+
+/// Collects the distinct `(formatted label, raw value)` pairs per
+/// Filters-zone field in first-seen order, formatting each distinct raw
+/// value once. A field stops collecting at `cap` labels.
+struct FilterValueCollector<'f> {
+    fields: &'f [usize],
+    cap: usize,
+    seen_raw: Vec<RawValueMap<()>>,
+    seen_labels: Vec<HashSet<String>>,
+    lists: Vec<Vec<(String, CellValue)>>,
+}
+
+impl<'f> FilterValueCollector<'f> {
+    fn new(fields: &'f [usize], cap: usize) -> Self {
+        Self {
+            fields,
+            cap,
+            seen_raw: fields.iter().map(|_| RawValueMap::new()).collect(),
+            seen_labels: fields.iter().map(|_| HashSet::new()).collect(),
+            lists: fields.iter().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    fn visit(&mut self, row: &[CellValue], formats: &[ResolvedColumnFormat]) {
+        for (i, &field) in self.fields.iter().enumerate() {
+            let list = &mut self.lists[i];
+            if list.len() >= self.cap {
+                continue;
+            }
+            let Some(fmt) = formats.get(field) else {
+                continue;
+            };
+            let cell = row.get(field).unwrap_or(&NONE_CELL);
+            let labels = &mut self.seen_labels[i];
+            self.seen_raw[i].get_or_insert_with(cell, || {
+                let label = format_cell(cell, fmt).0;
+                if labels.insert(label.clone()) {
+                    list.push((label, cell.clone()));
+                }
+            });
+        }
+    }
+
+    fn finish(self) -> FilterValues {
+        self.fields.iter().copied().zip(self.lists).collect()
+    }
 }
 
 /// Remove the "Show source rows" action (it cannot work over a row source)
@@ -437,6 +568,20 @@ pub struct PivotState {
     pub(crate) visible_rows: Arc<Vec<VisibleRow>>,
     /// Flattened display columns.
     pub(crate) visible_cols: Arc<Vec<VisibleCol>>,
+    /// Per column-header depth, the merged group run each visible column
+    /// sits in (see [`ColRun`]). Rebuilt with [`Self::visible_cols`] so the
+    /// header painter and hit-testing never scan runs per frame.
+    pub(crate) col_runs: Arc<Vec<Vec<ColRun>>>,
+    /// Bumped whenever [`Self::result`]'s values or labels change; keys the
+    /// paint cache.
+    pub(crate) result_generation: u64,
+    /// Whether the row tree is currently in canonical order (as the engine
+    /// produced it), so [`Self::resort`] can skip redundant re-sorts.
+    rows_canonical: bool,
+    /// Same for the column tree.
+    cols_canonical: bool,
+    /// Formatted, shaped value-cell text retained across frames.
+    pub(crate) paint_cache: Rc<RefCell<PivotPaintCache>>,
     /// Collapsed row groups, keyed by label path so collapse state survives
     /// recomputes (node ids do not).
     pub(crate) collapsed_row_paths: HashSet<Vec<String>>,
@@ -555,6 +700,11 @@ impl PivotState {
             value_fmt: default_value_format(),
             visible_rows: Arc::new(Vec::new()),
             visible_cols: Arc::new(Vec::new()),
+            col_runs: Arc::new(Vec::new()),
+            result_generation: 0,
+            rows_canonical: true,
+            cols_canonical: true,
+            paint_cache: Rc::new(RefCell::new(PivotPaintCache::default())),
             collapsed_row_paths: HashSet::new(),
             collapsed_col_paths: HashSet::new(),
             sort: None,
@@ -601,6 +751,19 @@ impl PivotState {
         self.source_columns = columns;
         self.source_rows = rows;
         self.recompute();
+    }
+
+    /// [`Self::set_source`] with [`Self::recompute_in_background`]: used
+    /// while the pivot is on screen, where a large source must not stall
+    /// the UI.
+    pub(crate) fn set_source_in_background(
+        &mut self,
+        columns: Vec<Column>,
+        rows: Arc<Vec<Vec<CellValue>>>,
+    ) {
+        self.source_columns = columns;
+        self.source_rows = rows;
+        self.recompute_in_background();
     }
 
     /// `true` when `rows` is a different snapshot than the current source.
@@ -673,8 +836,10 @@ impl PivotState {
         match output.outcome {
             Ok((result, values)) => {
                 self.scan_failed = false;
-                self.result = Arc::new(result);
-                self.scanned_filter_values = values;
+                self.replace_result(result);
+                if let Some(values) = values {
+                    self.scanned_filter_values = values;
+                }
                 if let Some(p) = &mut self.filter_popover {
                     if p.rows.is_empty() {
                         let (field, anchor) = (p.field, p.anchor);
@@ -684,7 +849,7 @@ impl PivotState {
             }
             Err(_) => {
                 self.scan_failed = true;
-                self.result = Arc::new(PivotResult::default());
+                self.replace_result(PivotResult::default());
             }
         }
         self.resort();
@@ -692,7 +857,9 @@ impl PivotState {
 
     /// Queue a background pivot over `source` for the current layout,
     /// cancelling any earlier one. The current result stays until it lands.
-    fn queue_scan(&mut self, source: Arc<dyn RowSource>) {
+    /// `collect_filter_values` also gathers the Filters-zone checklists
+    /// (needed only for a [`RowSource`]).
+    fn queue_scan(&mut self, source: Arc<dyn RowSource>, collect_filter_values: bool) {
         self.cancel_scan();
         self.scan_generation += 1;
         let control = ScanControl::new();
@@ -711,6 +878,7 @@ impl PivotState {
             config: self.config.clone(),
             formats: self.label_formats.clone(),
             filters,
+            collect_filter_values,
         };
         self.scan = Some(PivotScan {
             control,
@@ -726,6 +894,28 @@ impl PivotState {
         }
     }
 
+    /// Install a freshly computed result. Column node ids are positions in
+    /// one result's tree, so a "sort rows by this column" key is carried over
+    /// by the column's grouping path; when that column no longer exists the
+    /// sort falls back to canonical order instead of reading a stranger.
+    fn replace_result(&mut self, result: PivotResult) {
+        if let Some((PivotSortKey::RowsByColumn(key), dir)) = self.sort {
+            if key != TOTAL_KEY {
+                let remapped = (key < self.result.col_nodes.len())
+                    .then(|| node_path(&self.result.col_nodes, key))
+                    .and_then(|path| {
+                        find_node_by_path(&result.col_nodes, &result.col_roots, &path)
+                    });
+                self.sort = remapped.map(|k| (PivotSortKey::RowsByColumn(k), dir));
+            }
+        }
+        self.result = Arc::new(result);
+        self.result_generation += 1;
+        // The engine emits both trees in canonical order.
+        self.rows_canonical = true;
+        self.cols_canonical = true;
+    }
+
     /// Source column metadata (for building field lists).
     #[must_use]
     pub fn source_columns(&self) -> &[Column] {
@@ -734,7 +924,25 @@ impl PivotState {
 
     /// Re-run the pivot engine against the current config/filters, then
     /// rebuild the flattened display lists. Never mutates the source rows.
+    ///
+    /// In-memory rows are pivoted inline, so [`Self::result`] is current on
+    /// return (a [`RowSource`] is always read in the background). The
+    /// pivot's own controls use [`Self::recompute_in_background`] instead.
     pub fn recompute(&mut self) {
+        self.recompute_with(true);
+    }
+
+    /// [`Self::recompute`] for interactive changes: in-memory sources larger
+    /// than [`BACKGROUND_PIVOT_MIN_ROWS`] rows are queued for the background
+    /// executor like [`Self::set_row_source`] scans, so the UI never stalls;
+    /// the previous result stays on screen with a progress label
+    /// ([`Self::is_scanning`], [`Self::scan_status`]) until the new one
+    /// lands. The scan starts when the pivot view next renders.
+    pub fn recompute_in_background(&mut self) {
+        self.recompute_with(false);
+    }
+
+    fn recompute_with(&mut self, blocking: bool) {
         self.config.clamp_to_columns(self.source_columns.len());
         let filter_fields = self.config.filter_fields.clone();
         self.filter_values
@@ -744,19 +952,23 @@ impl PivotState {
         self.scan_failed = false;
         if !self.config.is_ready() {
             self.cancel_scan();
-            self.result = Arc::new(PivotResult::default());
+            self.replace_result(PivotResult::default());
         } else if let Some(source) = self.row_source.clone() {
-            self.queue_scan(source);
+            self.queue_scan(source, true);
+        } else if !blocking && self.source_rows.len() > BACKGROUND_PIVOT_MIN_ROWS {
+            let rows: Arc<dyn RowSource> = Arc::new(SharedRows(Arc::clone(&self.source_rows)));
+            self.queue_scan(rows, false);
         } else {
             self.cancel_scan();
             let included = self.filtered_source_rows();
-            self.result = Arc::new(compute_pivot(
+            let result = compute_pivot(
                 &self.source_columns,
                 &self.source_rows,
                 &included,
                 &self.config,
                 &self.label_formats,
-            ));
+            );
+            self.replace_result(result);
         }
         self.value_fmt = self.build_value_format();
         self.resort();
@@ -801,8 +1013,9 @@ impl PivotState {
         if active.is_empty() {
             return (0..self.source_rows.len()).collect();
         }
+        let mut filter = FilterTest::new(&active, &self.label_formats);
         (0..self.source_rows.len())
-            .filter(|&r| passes_filters(&self.source_rows[r], &active, &self.label_formats))
+            .filter(|&r| filter.passes(&self.source_rows[r]))
             .collect()
     }
 
@@ -852,6 +1065,42 @@ impl PivotState {
     }
 
     // ------------------------------------------------------------------
+    // Presentation options (no engine work)
+    // ------------------------------------------------------------------
+
+    /// Set [`PivotConfig::flat_rows`]. Presentation only: re-flattens the
+    /// current result instead of re-running the engine.
+    pub fn set_flat_rows(&mut self, flat: bool) {
+        self.config.flat_rows = flat;
+        self.rebuild_visible();
+    }
+
+    /// Set [`PivotConfig::show_row_subtotals`]. Paint-only; the result and
+    /// layout are untouched.
+    pub fn set_show_row_subtotals(&mut self, show: bool) {
+        self.config.show_row_subtotals = show;
+    }
+
+    /// Set [`PivotConfig::show_column_subtotals`]. Re-flattens the columns
+    /// without re-running the engine (every subtotal is already computed).
+    pub fn set_show_column_subtotals(&mut self, show: bool) {
+        self.config.show_column_subtotals = show;
+        self.rebuild_visible();
+    }
+
+    /// Set [`PivotConfig::show_row_grand_total`]. Re-flattens only.
+    pub fn set_show_row_grand_total(&mut self, show: bool) {
+        self.config.show_row_grand_total = show;
+        self.rebuild_visible();
+    }
+
+    /// Set [`PivotConfig::show_column_grand_total`]. Re-flattens only.
+    pub fn set_show_column_grand_total(&mut self, show: bool) {
+        self.config.show_column_grand_total = show;
+        self.rebuild_visible();
+    }
+
+    // ------------------------------------------------------------------
     // Flattening / expand-collapse
     // ------------------------------------------------------------------
 
@@ -863,11 +1112,9 @@ impl PivotState {
             &self.collapsed_row_paths,
             &self.config,
         ));
-        self.visible_cols = Arc::new(flatten_cols(
-            &self.result,
-            &self.collapsed_col_paths,
-            &self.config,
-        ));
+        let visible_cols = flatten_cols(&self.result, &self.collapsed_col_paths, &self.config);
+        self.col_runs = Arc::new(col_runs(&self.result, &visible_cols));
+        self.visible_cols = Arc::new(visible_cols);
         self.clamp_selection();
         self.clamp_scroll_to_bounds();
     }
@@ -986,44 +1233,70 @@ impl PivotState {
     /// Re-apply the active sort to the result trees, then re-flatten.
     /// Collapse only hides children — sorting is computed over all groups,
     /// so re-expanding shows children in sorted order.
+    ///
+    /// Every sort applies over the canonical (ascending grouping value)
+    /// order so ties resolve deterministically; an axis already in that
+    /// order is not re-sorted, and the result is only copied-on-write when
+    /// a tree actually has to change.
     pub(crate) fn resort(&mut self) {
-        let result = Arc::make_mut(&mut self.result);
-        // Always restore the canonical (ascending grouping value) order
-        // first so the active sort applies over a deterministic base.
-        sort_axis_by_key(&mut result.row_nodes, &mut result.row_roots, false);
-        sort_axis_by_key(&mut result.col_nodes, &mut result.col_roots, false);
-        match self.sort {
-            None => {}
-            Some((PivotSortKey::RowLabel, dir)) => {
-                sort_axis_by_key(
-                    &mut result.row_nodes,
-                    &mut result.row_roots,
-                    dir == SortDirection::Descending,
-                );
+        let (row_sort, col_sort) = match self.sort {
+            None => (None, None),
+            Some((PivotSortKey::ColLabel, dir)) => (None, Some(dir)),
+            Some((key, dir)) => (Some((key, dir)), None),
+        };
+        // Ascending label order *is* the canonical order.
+        let row_sort =
+            row_sort.filter(|&s| s != (PivotSortKey::RowLabel, SortDirection::Ascending));
+        let col_sort = col_sort.filter(|&dir| dir != SortDirection::Ascending);
+
+        if !self.rows_canonical || row_sort.is_some() {
+            let result = Arc::make_mut(&mut self.result);
+            if !self.rows_canonical {
+                sort_canonical(&mut result.row_nodes, &mut result.row_roots);
+                self.rows_canonical = true;
             }
-            Some((PivotSortKey::ColLabel, dir)) => {
-                sort_axis_by_key(
-                    &mut result.col_nodes,
-                    &mut result.col_roots,
-                    dir == SortDirection::Descending,
-                );
+            match row_sort {
+                Some((PivotSortKey::RowLabel, _)) => {
+                    sort_tree(&mut result.row_nodes, &mut result.row_roots, |n, a, b| {
+                        compare_cells(&n[a].sort_key, &n[b].sort_key).reverse()
+                    });
+                    self.rows_canonical = false;
+                }
+                Some((PivotSortKey::RowsByColumn(col_key), dir)) => {
+                    let PivotResult {
+                        row_nodes,
+                        row_roots,
+                        values,
+                        ..
+                    } = result;
+                    let keys: Vec<&CellValue> = (0..row_nodes.len())
+                        .map(|id| values.get(&(id, col_key)).unwrap_or(&NONE_CELL))
+                        .collect();
+                    let descending = dir == SortDirection::Descending;
+                    sort_tree(row_nodes, row_roots, |_, a, b| {
+                        let ord = compare_cells(keys[a], keys[b]);
+                        if descending {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    });
+                    self.rows_canonical = false;
+                }
+                Some((PivotSortKey::ColLabel, _)) | None => {}
             }
-            Some((PivotSortKey::RowsByColumn(col_key), dir)) => {
-                let keys: Vec<CellValue> = (0..result.row_nodes.len())
-                    .map(|id| {
-                        result
-                            .values
-                            .get(&(id, col_key))
-                            .cloned()
-                            .unwrap_or(CellValue::None)
-                    })
-                    .collect();
-                sort_axis_by(
-                    &mut result.row_nodes,
-                    &mut result.row_roots,
-                    &keys,
-                    dir == SortDirection::Descending,
-                );
+        }
+        if !self.cols_canonical || col_sort.is_some() {
+            let result = Arc::make_mut(&mut self.result);
+            if !self.cols_canonical {
+                sort_canonical(&mut result.col_nodes, &mut result.col_roots);
+                self.cols_canonical = true;
+            }
+            if col_sort.is_some() {
+                sort_tree(&mut result.col_nodes, &mut result.col_roots, |n, a, b| {
+                    compare_cells(&n[a].sort_key, &n[b].sort_key).reverse()
+                });
+                self.cols_canonical = false;
             }
         }
         self.rebuild_visible();
@@ -1039,7 +1312,6 @@ impl PivotState {
         if field >= self.source_columns.len() {
             return;
         }
-        let fmt = &self.label_formats[field];
         let allowed = self.filter_values.get(&field);
         let mut pairs: Vec<(String, CellValue)> = if self.row_source.is_some() {
             // Collected by the last background pivot; empty until the scan
@@ -1049,16 +1321,12 @@ impl PivotState {
                 .cloned()
                 .unwrap_or_default()
         } else {
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut pairs = Vec::new();
+            let fields = [field];
+            let mut collector = FilterValueCollector::new(&fields, usize::MAX);
             for row in self.source_rows.iter() {
-                let cell = row.get(field).unwrap_or(&CellValue::None);
-                let label = format_cell(cell, fmt).0;
-                if seen.insert(label.clone()) {
-                    pairs.push((label, cell.clone()));
-                }
+                collector.visit(row, &self.label_formats);
             }
-            pairs
+            collector.finish().remove(&field).unwrap_or_default()
         };
         pairs.sort_by(|(_, a), (_, b)| compare_cells(a, b));
         let rows = pairs
@@ -1126,7 +1394,7 @@ impl PivotState {
                     .collect(),
             );
         }
-        self.recompute();
+        self.recompute_in_background();
     }
 
     /// Close the popover (its edits are already applied — auto-apply).
@@ -1137,7 +1405,7 @@ impl PivotState {
     /// Clear the filter on one Filters-zone field.
     pub fn clear_filter(&mut self, field: usize) {
         if self.filter_values.remove(&field).is_some() {
-            self.recompute();
+            self.recompute_in_background();
         }
         if let Some(p) = &mut self.filter_popover {
             if p.field == field {
@@ -1210,13 +1478,43 @@ impl PivotState {
             return;
         };
         mutate(&mut fmt);
+        let before = self.label_formats.get(dialog.field).cloned();
         match dialog.zone {
             PivotZone::Values => self.config.value_format = Some(fmt),
             _ => {
                 self.config.field_formats.insert(dialog.field, fmt);
             }
         }
-        self.recompute();
+        self.apply_format_change(dialog, before);
+    }
+
+    /// Bring derived state up to date after the dialog edited a format,
+    /// doing only the work the change needs: value-cell formats only
+    /// affect display; a label format whose text is unchanged (alignment,
+    /// red negatives) only affects paint; anything that can change group
+    /// labels — and so the grouping itself and the filter allow-lists —
+    /// re-runs the engine.
+    fn apply_format_change(
+        &mut self,
+        dialog: PivotFormatDialog,
+        before: Option<ResolvedColumnFormat>,
+    ) {
+        if dialog.zone == PivotZone::Values {
+            self.value_fmt = self.build_value_format();
+            self.result_generation += 1;
+            return;
+        }
+        self.label_formats = self.build_label_formats();
+        let after = self.label_formats.get(dialog.field);
+        let same_text = match (before.as_ref(), after) {
+            (Some(b), Some(a)) => label_text_unchanged(b, a),
+            _ => false,
+        };
+        if same_text {
+            self.result_generation += 1;
+        } else {
+            self.recompute_in_background();
+        }
     }
 
     /// Drop the open dialog's override, reverting the field to its resolved
@@ -1225,13 +1523,14 @@ impl PivotState {
         let Some(dialog) = self.format_dialog else {
             return;
         };
+        let before = self.label_formats.get(dialog.field).cloned();
         match dialog.zone {
             PivotZone::Values => self.config.value_format = None,
             _ => {
                 self.config.field_formats.remove(&dialog.field);
             }
         }
-        self.recompute();
+        self.apply_format_change(dialog, before);
     }
 
     // ------------------------------------------------------------------
@@ -1546,8 +1845,16 @@ impl PivotState {
             return;
         };
 
+        // Finding the driving rows scans the whole source, and only a
+        // registered provider can read them (the built-in actions drill by
+        // filters instead), so skip the scan for the built-in menu.
+        let source_row_indices = if self.context_menu_provider.is_some() {
+            self.source_rows_for(row_key, col_key)
+        } else {
+            Vec::new()
+        };
         let request = PivotContextMenuRequest {
-            source_row_indices: self.source_rows_for(row_key, col_key),
+            source_row_indices,
             target,
             aggregation: self.config.aggregation,
             value_field_index: self.config.value_field,
@@ -1616,18 +1923,7 @@ impl PivotState {
     /// Display label for a visible row.
     #[must_use]
     pub fn row_label(&self, row: &VisibleRow) -> String {
-        match row.kind {
-            VisibleRowKind::GrandTotal => {
-                crate::localization::text("datatable.pivot.totals.grand_total")
-            }
-            _ if row.key == TOTAL_KEY => crate::localization::text("datatable.pivot.totals.total"),
-            _ => self
-                .result
-                .row_nodes
-                .get(row.key)
-                .map(|n| self.display_group_label(&n.label))
-                .unwrap_or_default(),
-        }
+        visible_row_label(&self.result, row, &self.config.blank_label)
     }
 
     /// Display label for a visible column (as shown at the innermost header
@@ -1660,11 +1956,7 @@ impl PivotState {
     }
 
     fn display_group_label(&self, label: &str) -> String {
-        if label == self.config.blank_label && self.config.blank_label == "(blank)" {
-            crate::localization::text("datatable.pivot.group.blank")
-        } else {
-            label.to_owned()
-        }
+        display_group_label(label, &self.config.blank_label)
     }
 
     /// The value cell for a visible (row, col) pair.
@@ -1740,7 +2032,7 @@ impl PivotState {
     /// Total header block height in pixels.
     #[must_use]
     pub fn header_height(&self) -> f32 {
-        self.header_levels() as f32 * self.header_row_height
+        header_height(self.header_levels(), self.header_row_height)
     }
 
     /// Content size of the data region (all rows × all columns), in pixels.
@@ -1753,12 +2045,13 @@ impl PivotState {
     }
 
     pub(crate) fn scrollbar_reserved(&self) -> (f32, f32) {
-        let (cw, ch) = self.content_size();
-        let vw = f32::from(self.bounds.size.width) - self.row_header_width;
-        let vh = f32::from(self.bounds.size.height) - self.header_height();
-        let reserved_w = if ch > vh { SCROLLBAR_SIZE } else { 0.0 };
-        let reserved_h = if cw > vw { SCROLLBAR_SIZE } else { 0.0 };
-        (reserved_w, reserved_h)
+        scrollbar_reservation(
+            self.content_size(),
+            (
+                f32::from(self.bounds.size.width) - self.row_header_width,
+                f32::from(self.bounds.size.height) - self.header_height(),
+            ),
+        )
     }
 
     pub(crate) fn max_scroll(&self) -> (f32, f32) {
@@ -1909,30 +2202,13 @@ impl PivotState {
     /// plus the first visible column of its contiguous run. `None` when the
     /// column has no ancestor at that depth (e.g. the grand-total column).
     pub(crate) fn col_group_run_at(&self, col: usize, depth: usize) -> Option<(usize, usize)> {
-        let node = self.col_ancestor_at(col, depth)?;
-        let mut start = col;
-        while start > 0 && self.col_ancestor_at(start - 1, depth) == Some(node) {
-            start -= 1;
-        }
-        Some((node, start))
+        let run = self.col_runs.get(depth)?.get(col)?;
+        run.node.map(|node| (node, run.start))
     }
 
     /// The column-axis node displayed at `depth` for visible column `col`.
     pub(crate) fn col_ancestor_at(&self, col: usize, depth: usize) -> Option<usize> {
-        let vc = self.visible_cols.get(col)?;
-        if vc.key == TOTAL_KEY {
-            return None;
-        }
-        let mut id = vc.key;
-        let mut d = self.result.col_nodes.get(id)?.depth;
-        if depth > d {
-            return None;
-        }
-        while d > depth {
-            id = self.result.col_nodes[id].parent?;
-            d -= 1;
-        }
-        Some(id)
+        col_ancestor(&self.result, &self.visible_cols, col, depth)
     }
 
     // ------------------------------------------------------------------
@@ -2091,6 +2367,63 @@ impl PivotState {
         }
     }
 
+    /// What the painter shows that pointer, wheel, and key handling can
+    /// change. Compared before/after an event so the widget re-renders only
+    /// when something visible moved.
+    fn interaction_snapshot(&self) -> InteractionSnapshot {
+        let offset = self.scroll_handle.offset();
+        InteractionSnapshot {
+            hover: hover_paint_key(self.hover_hit),
+            selection: self.selection,
+            scroll: (f32::from(offset.x), f32::from(offset.y)),
+            overscroll: self.scroll_overscroll_shift(),
+            sizes: (self.row_height, self.value_col_width, self.row_header_width),
+            overlays: (self.filter_popover.is_some(), self.menu.is_some()),
+        }
+    }
+
+    /// [`Self::handle_mouse_move`], returning whether the pivot needs a
+    /// repaint (hover affordance, selection, scroll, or a resize changed).
+    pub(crate) fn handle_mouse_move_repaints(
+        &mut self,
+        pos: Point<Pixels>,
+        left_down: bool,
+    ) -> bool {
+        let before = self.interaction_snapshot();
+        self.handle_mouse_move(pos, left_down);
+        self.interaction_snapshot() != before
+    }
+
+    /// [`Self::handle_mouse_up`], returning whether a drag was in progress.
+    pub(crate) fn handle_mouse_up_repaints(&mut self) -> bool {
+        let dragging =
+            self.is_selecting || self.scrollbar_drag.is_some() || self.resize_drag.is_some();
+        self.handle_mouse_up();
+        dragging
+    }
+
+    /// the wheel handler, returning whether the pivot needs a render:
+    /// the content moved, or the scroll physics needs its frame loop
+    /// started (the widget spawns it from render).
+    pub(crate) fn handle_wheel_repaints(
+        &mut self,
+        delta: (f32, f32),
+        precise: bool,
+        phase: TouchPhase,
+    ) -> bool {
+        let before = self.interaction_snapshot();
+        self.handle_wheel(delta, precise, phase);
+        self.interaction_snapshot() != before
+            || (self.scroll_physics.needs_step() && !self.scroll_anim_active)
+    }
+
+    /// [`Self::handle_key`], returning whether anything visible changed.
+    pub(crate) fn handle_key_repaints(&mut self, ks: &gpui::Keystroke, cx: &mut App) -> bool {
+        let before = self.interaction_snapshot();
+        self.handle_key(ks, cx);
+        self.interaction_snapshot() != before
+    }
+
     /// Handle mouse-up: end any drag.
     pub fn handle_mouse_up(&mut self) {
         self.is_selecting = false;
@@ -2150,7 +2483,7 @@ impl PivotState {
 
     /// Apply a direct scroll delta, clamped to the content. This is the
     /// instant, physics-free path (keyboard paging, hosts, tests); the wheel
-    /// handler goes through [`Self::handle_wheel`] instead. Cancels any
+    /// handler goes through the wheel handler instead. Cancels any
     /// in-flight glide or bounce, since a direct write is position control.
     pub fn apply_scroll_delta(&mut self, dx: f32, dy: f32) {
         self.scroll_physics.reset();
@@ -2397,6 +2730,101 @@ fn default_value_format() -> ResolvedColumnFormat {
     crate::config::GridConfig::default().resolve(usize::MAX, ColumnKind::Decimal)
 }
 
+/// Whether two label formats produce the same label text, differing at
+/// most in presentation (alignment, red negatives), which paint reads
+/// straight from the formats.
+fn label_text_unchanged(a: &ResolvedColumnFormat, b: &ResolvedColumnFormat) -> bool {
+    let strip = |f: &ResolvedColumnFormat| {
+        let mut f = f.clone();
+        f.number.alignment = TextAlignment::Left;
+        f.number.show_negative_red = false;
+        f.string.alignment = TextAlignment::Left;
+        f.date.alignment = TextAlignment::Left;
+        f.boolean.alignment = TextAlignment::Left;
+        f
+    };
+    strip(a) == strip(b)
+}
+
+/// Total height of `levels` stacked header rows.
+pub(crate) fn header_height(levels: usize, header_row_height: f32) -> f32 {
+    levels as f32 * header_row_height
+}
+
+/// Space reserved for the `(vertical, horizontal)` scrollbars: a bar is
+/// shown when the `(width, height)` content overflows the data viewport
+/// (the bounds minus the row-label area and the header block).
+pub(crate) fn scrollbar_reservation(content: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+    let reserved_w = if content.1 > viewport.1 {
+        SCROLLBAR_SIZE
+    } else {
+        0.0
+    };
+    let reserved_h = if content.0 > viewport.0 {
+        SCROLLBAR_SIZE
+    } else {
+        0.0
+    };
+    (reserved_w, reserved_h)
+}
+
+/// A group label as displayed: the default blank label is localized,
+/// everything else shows as grouped.
+pub(crate) fn display_group_label(label: &str, blank_label: &str) -> String {
+    if label == blank_label && blank_label == "(blank)" {
+        crate::localization::text("datatable.pivot.group.blank")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Display label for a visible row (shared by the state and the painter).
+pub(crate) fn visible_row_label(
+    result: &PivotResult,
+    row: &VisibleRow,
+    blank_label: &str,
+) -> String {
+    match row.kind {
+        VisibleRowKind::GrandTotal => {
+            crate::localization::text("datatable.pivot.totals.grand_total")
+        }
+        _ if row.key == TOTAL_KEY => crate::localization::text("datatable.pivot.totals.total"),
+        _ => result
+            .row_nodes
+            .get(row.key)
+            .map(|n| display_group_label(&n.label, blank_label))
+            .unwrap_or_default(),
+    }
+}
+
+/// See [`PivotState::interaction_snapshot`].
+#[derive(Clone, Copy, PartialEq)]
+struct InteractionSnapshot {
+    hover: Option<PivotHitResult>,
+    selection: Option<(usize, usize, usize, usize)>,
+    scroll: (f32, f32),
+    overscroll: (f32, f32),
+    sizes: (f32, f32, f32),
+    overlays: (bool, bool),
+}
+
+/// The part of a hover hit the painter reads: header glyphs and cursors
+/// react to header, chevron, corner, and border hits; moving between data
+/// cells, row labels, or empty space paints nothing new.
+fn hover_paint_key(hit: Option<PivotHitResult>) -> Option<PivotHitResult> {
+    match hit {
+        Some(
+            PivotHitResult::Cell { .. }
+            | PivotHitResult::RowHeader { .. }
+            | PivotHitResult::None
+            | PivotHitResult::VScrollbar
+            | PivotHitResult::HScrollbar,
+        )
+        | None => None,
+        other => other,
+    }
+}
+
 fn norm_rect(r1: usize, c1: usize, r2: usize, c2: usize) -> (usize, usize, usize, usize) {
     (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))
 }
@@ -2427,6 +2855,21 @@ pub(crate) fn node_path(nodes: &[PivotNode], node: usize) -> Vec<String> {
     }
     path.reverse();
     path
+}
+
+/// The node whose grouping path (root → node labels) is `path`, if any.
+fn find_node_by_path(nodes: &[PivotNode], roots: &[usize], path: &[String]) -> Option<usize> {
+    let mut level = roots;
+    let mut found = None;
+    for label in path {
+        let id = level
+            .iter()
+            .copied()
+            .find(|&id| nodes.get(id).is_some_and(|n| &n.label == label))?;
+        level = &nodes[id].children;
+        found = Some(id);
+    }
+    found
 }
 
 /// The full grouping path (root → `key`) as public path components.
@@ -2480,22 +2923,10 @@ pub(crate) fn rows_matching_path(
     if constraints.is_empty() {
         return base.to_vec();
     }
+    let mut test = PathTest::new(constraints, formats, blank_label);
     base.iter()
         .copied()
-        .filter(|&r| {
-            constraints.iter().all(|(field, label)| {
-                let cell = rows
-                    .get(r)
-                    .and_then(|row| row.get(*field))
-                    .unwrap_or(&CellValue::None);
-                let cell_label = if matches!(cell, CellValue::None) {
-                    blank_label.to_owned()
-                } else {
-                    format_cell(cell, &formats[*field]).0
-                };
-                cell_label == *label
-            })
-        })
+        .filter(|&r| rows.get(r).is_some_and(|row| test.matches(row)))
         .collect()
 }
 
@@ -2519,6 +2950,42 @@ fn all_group_paths(nodes: &[PivotNode]) -> HashSet<Vec<String>> {
         .filter(|(_, n)| !n.is_leaf())
         .map(|(id, _)| node_path(nodes, id))
         .collect()
+}
+
+/// Which nodes the collapse set names, by node id. Collapse state is kept
+/// as label paths (they survive recomputes; node ids do not); resolving
+/// each path once against a `(parent, label)` index keeps flattening free
+/// of per-node label clones and path lookups.
+fn collapsed_node_mask(nodes: &[PivotNode], collapsed: &HashSet<Vec<String>>) -> Option<Vec<bool>> {
+    if collapsed.is_empty() {
+        return None;
+    }
+    let index: FxHashMap<(usize, &str), usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(id, n)| ((n.parent.unwrap_or(TOTAL_KEY), n.label.as_str()), id))
+        .collect();
+    let mut mask = vec![false; nodes.len()];
+    for path in collapsed {
+        let mut parent = TOTAL_KEY;
+        let mut found = None;
+        for label in path {
+            match index.get(&(parent, label.as_str())) {
+                Some(&id) => {
+                    parent = id;
+                    found = Some(id);
+                }
+                None => {
+                    found = None;
+                    break;
+                }
+            }
+        }
+        if let Some(id) = found {
+            mask[id] = true;
+        }
+    }
+    Some(mask)
 }
 
 /// Flatten the row tree into display rows, honoring the collapse set.
@@ -2569,14 +3036,12 @@ pub(crate) fn flatten_rows(
     }
     fn walk(
         result: &PivotResult,
-        collapsed: &HashSet<Vec<String>>,
+        collapsed: Option<&[bool]>,
         id: usize,
-        path: &mut Vec<String>,
         zebra: &mut bool,
         out: &mut Vec<VisibleRow>,
     ) {
         let node = &result.row_nodes[id];
-        path.push(node.label.clone());
         if node.is_leaf() {
             out.push(VisibleRow {
                 key: id,
@@ -2585,7 +3050,7 @@ pub(crate) fn flatten_rows(
                 zebra: *zebra,
             });
             *zebra = !*zebra;
-        } else if collapsed.contains(path) {
+        } else if collapsed.is_some_and(|mask| mask[id]) {
             *zebra = false;
             out.push(VisibleRow {
                 key: id,
@@ -2603,16 +3068,15 @@ pub(crate) fn flatten_rows(
                 zebra: false,
             });
             for &child in &node.children {
-                walk(result, collapsed, child, path, zebra, out);
+                walk(result, collapsed, child, zebra, out);
             }
             *zebra = false;
         }
-        path.pop();
     }
-    let mut path = Vec::new();
+    let mask = collapsed_node_mask(&result.row_nodes, collapsed);
     let mut zebra = false;
     for &root in &result.row_roots {
-        walk(result, collapsed, root, &mut path, &mut zebra, &mut out);
+        walk(result, mask.as_deref(), root, &mut zebra, &mut out);
     }
     if config.show_row_grand_total && !out.is_empty() {
         out.push(VisibleRow {
@@ -2644,21 +3108,19 @@ pub(crate) fn flatten_cols(
     }
     fn walk(
         result: &PivotResult,
-        collapsed: &HashSet<Vec<String>>,
+        collapsed: Option<&[bool]>,
         config: &PivotConfig,
         id: usize,
-        path: &mut Vec<String>,
         out: &mut Vec<VisibleCol>,
     ) {
         let node = &result.col_nodes[id];
-        path.push(node.label.clone());
         if node.is_leaf() {
             out.push(VisibleCol {
                 key: id,
                 depth: node.depth,
                 kind: VisibleColKind::Leaf,
             });
-        } else if collapsed.contains(path) {
+        } else if collapsed.is_some_and(|mask| mask[id]) {
             out.push(VisibleCol {
                 key: id,
                 depth: node.depth,
@@ -2666,7 +3128,7 @@ pub(crate) fn flatten_cols(
             });
         } else {
             for &child in &node.children {
-                walk(result, collapsed, config, child, path, out);
+                walk(result, collapsed, config, child, out);
             }
             if config.show_column_subtotals {
                 out.push(VisibleCol {
@@ -2676,11 +3138,10 @@ pub(crate) fn flatten_cols(
                 });
             }
         }
-        path.pop();
     }
-    let mut path = Vec::new();
+    let mask = collapsed_node_mask(&result.col_nodes, collapsed);
     for &root in &result.col_roots {
-        walk(result, collapsed, config, root, &mut path, &mut out);
+        walk(result, mask.as_deref(), config, root, &mut out);
     }
     if config.show_column_grand_total && !out.is_empty() {
         out.push(VisibleCol {
@@ -2692,40 +3153,104 @@ pub(crate) fn flatten_cols(
     out
 }
 
+/// One visible column's merged header group at one depth: the group node
+/// shown there (`None` below a collapsed group, on subtotal or grand-total
+/// columns) and the visible-column span `[start, end)` of its contiguous
+/// run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColRun {
+    pub(crate) node: Option<usize>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The column-axis node displayed at `depth` for visible column `col`.
+pub(crate) fn col_ancestor(
+    result: &PivotResult,
+    visible_cols: &[VisibleCol],
+    col: usize,
+    depth: usize,
+) -> Option<usize> {
+    let vc = visible_cols.get(col)?;
+    if vc.key == TOTAL_KEY {
+        return None;
+    }
+    let mut id = vc.key;
+    let mut d = result.col_nodes.get(id)?.depth;
+    if depth > d {
+        return None;
+    }
+    while d > depth {
+        id = result.col_nodes.get(id)?.parent?;
+        d -= 1;
+    }
+    Some(id)
+}
+
+/// [`ColRun`]s for every column-header depth and visible column, in one
+/// linear pass per depth.
+pub(crate) fn col_runs(result: &PivotResult, visible_cols: &[VisibleCol]) -> Vec<Vec<ColRun>> {
+    (0..result.col_depth)
+        .map(|depth| {
+            let nodes: Vec<Option<usize>> = (0..visible_cols.len())
+                .map(|col| col_ancestor(result, visible_cols, col, depth))
+                .collect();
+            let mut runs = Vec::with_capacity(nodes.len());
+            let mut start = 0;
+            while start < nodes.len() {
+                let node = nodes[start];
+                let mut end = start + 1;
+                if node.is_some() {
+                    while end < nodes.len() && nodes[end] == node {
+                        end += 1;
+                    }
+                }
+                for _ in start..end {
+                    runs.push(ColRun { node, start, end });
+                }
+                start = end;
+            }
+            runs
+        })
+        .collect()
+}
+
 /// Sort both roots and every sibling list by the nodes' grouping value.
+#[cfg(test)]
 fn sort_axis_by_key(nodes: &mut [PivotNode], roots: &mut [usize], descending: bool) {
-    let keys: Vec<CellValue> = nodes.iter().map(|n| n.sort_key.clone()).collect();
-    sort_axis_by(nodes, roots, &keys, descending);
+    sort_tree(nodes, roots, |n, a, b| {
+        let ord = compare_cells(&n[a].sort_key, &n[b].sort_key);
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
 }
 
 /// Sort both roots and every sibling list by a per-node key vector.
+#[cfg(test)]
 fn sort_axis_by(
     nodes: &mut [PivotNode],
     roots: &mut [usize],
     keys: &[CellValue],
     descending: bool,
 ) {
-    let cmp = |a: &usize, b: &usize| {
-        let ord = compare_cells(&keys[*a], &keys[*b]);
+    sort_tree(nodes, roots, |_, a, b| {
+        let ord = compare_cells(&keys[a], &keys[b]);
         if descending {
             ord.reverse()
         } else {
             ord
         }
-    };
-    roots.sort_by(cmp);
-    for node in nodes.iter_mut() {
-        let mut children = std::mem::take(&mut node.children);
-        children.sort_by(cmp);
-        node.children = children;
-    }
+    });
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::config::GridConfig;
+    use crate::config::{GridConfig, KeyBindings};
     use crate::data::ColumnKind;
     use CellValue::{Decimal, Integer, Text};
 
@@ -3126,5 +3651,218 @@ mod tests {
         assert!(set.contains("(blank)"));
         let set = drill_filter_set("Europe", "(blank)");
         assert_eq!(set, HashSet::from(["Europe".to_owned()]));
+    }
+
+    #[test]
+    fn collapse_paths_that_no_longer_exist_are_ignored() {
+        let cfg = two_level_config();
+        let result = fixture_result(&cfg);
+        let mut collapsed = HashSet::new();
+        collapsed.insert(vec!["Atlantis".to_owned()]);
+        collapsed.insert(vec!["Europe".to_owned(), "Gizmo".to_owned()]);
+        // A path naming a leaf collapses nothing either.
+        collapsed.insert(vec!["Asia".to_owned(), "Widget".to_owned()]);
+        let rows = flatten_rows(&result, &collapsed, &cfg);
+        assert_eq!(rows, flatten_rows(&result, &HashSet::new(), &cfg));
+    }
+
+    #[test]
+    fn nested_collapse_path_targets_only_that_group() {
+        let mut cfg = two_level_config();
+        cfg.row_fields = vec![2, 0, 1];
+        let result = fixture_result(&cfg);
+        // Collapse 2023 › Europe only; 2024 › Europe stays open.
+        let y2023 = result.row_roots[0];
+        let label = result.row_nodes[y2023].label.clone();
+        let mut collapsed = HashSet::new();
+        collapsed.insert(vec![label, "Europe".to_owned()]);
+        let rows = flatten_rows(&result, &collapsed, &cfg);
+        let collapsed_rows: Vec<String> = rows
+            .iter()
+            .filter(|r| r.kind == VisibleRowKind::GroupHeader { expanded: false })
+            .map(|r| node_path(&result.row_nodes, r.key).join("/"))
+            .collect();
+        assert_eq!(collapsed_rows.len(), 1);
+        assert!(collapsed_rows[0].ends_with("/Europe"));
+        let full = flatten_rows(&result, &HashSet::new(), &cfg);
+        // Europe 2023 has two products (Gadget, Widget) hidden now.
+        assert_eq!(rows.len(), full.len() - 2);
+    }
+
+    #[test]
+    fn col_runs_merge_contiguous_groups() {
+        let mut cfg = two_level_config();
+        cfg.row_fields = vec![0];
+        cfg.column_fields = vec![2, 1];
+        cfg.show_column_subtotals = true;
+        let result = fixture_result(&cfg);
+        let cols = flatten_cols(&result, &HashSet::new(), &cfg);
+        let runs = col_runs(&result, &cols);
+        assert_eq!(runs.len(), 2);
+        for (depth, level) in runs.iter().enumerate() {
+            assert_eq!(level.len(), cols.len());
+            for (c, run) in level.iter().enumerate() {
+                assert_eq!(run.node, col_ancestor(&result, &cols, c, depth));
+                assert!(run.start <= c && c < run.end);
+                if run.node.is_some() {
+                    for other in run.start..run.end {
+                        assert_eq!(col_ancestor(&result, &cols, other, depth), run.node);
+                    }
+                    let before = run.start.checked_sub(1);
+                    assert!(
+                        before.is_none_or(|b| col_ancestor(&result, &cols, b, depth) != run.node)
+                    );
+                    assert!(
+                        run.end == cols.len()
+                            || col_ancestor(&result, &cols, run.end, depth) != run.node
+                    );
+                } else {
+                    assert_eq!(run.end, run.start + 1);
+                }
+            }
+        }
+        // 2023 [Gadget, Widget, Total], 2024 [Gadget, Widget, Total], Grand:
+        // a group's subtotal column belongs to its run at the group's depth.
+        assert_eq!(
+            runs[0][0],
+            ColRun {
+                node: runs[0][0].node,
+                start: 0,
+                end: 3
+            }
+        );
+        assert_eq!(runs[1][2].node, None, "subtotal has no product-level group");
+    }
+
+    #[test]
+    fn filter_test_matches_naive_formatting() {
+        let rows = fixture_rows();
+        let columns = fixture_columns();
+        let formats = GridConfig::default().resolve_all(&columns);
+        let allowed: HashSet<String> = HashSet::from(["Europe".to_owned(), "2024".to_owned()]);
+        let years: HashSet<String> = HashSet::from(["2023".to_owned()]);
+        let active = vec![(0, &allowed), (2, &years)];
+        let mut test = FilterTest::new(&active, &formats);
+        for row in &rows {
+            let naive = active.iter().all(|(field, allowed)| {
+                allowed.contains(&format_cell(&row[*field], &formats[*field]).0)
+            });
+            assert_eq!(test.passes(row), naive);
+        }
+        // Repeated values hit the memo and keep answering the same.
+        assert_eq!(
+            rows.iter().filter(|r| test.passes(r)).count(),
+            rows.iter().filter(|r| test.passes(r)).count()
+        );
+    }
+
+    #[test]
+    fn label_text_unchanged_ignores_presentation_only() {
+        let columns = fixture_columns();
+        let formats = GridConfig::default().resolve_all(&columns);
+        let base = formats[2].clone();
+        let mut aligned = base.clone();
+        aligned.number.alignment = TextAlignment::Center;
+        aligned.string.alignment = TextAlignment::Center;
+        aligned.number.show_negative_red = !aligned.number.show_negative_red;
+        assert!(label_text_unchanged(&base, &aligned));
+        let mut separated = base.clone();
+        separated.number.thousands_separator = !separated.number.thousands_separator;
+        assert!(!label_text_unchanged(&base, &separated));
+    }
+
+    #[test]
+    fn hover_paint_key_ignores_moves_that_paint_nothing() {
+        let cell = |row, col| Some(PivotHitResult::Cell { row, col });
+        assert_eq!(hover_paint_key(cell(0, 0)), hover_paint_key(cell(5, 3)));
+        assert_eq!(hover_paint_key(cell(0, 0)), hover_paint_key(None));
+        assert_eq!(
+            hover_paint_key(Some(PivotHitResult::RowHeader { row: 2 })),
+            hover_paint_key(Some(PivotHitResult::None))
+        );
+        assert_ne!(
+            hover_paint_key(Some(PivotHitResult::ColHeader { level: 1, col: 0 })),
+            hover_paint_key(Some(PivotHitResult::ColHeader { level: 1, col: 1 }))
+        );
+        assert_ne!(
+            hover_paint_key(cell(0, 0)),
+            hover_paint_key(Some(PivotHitResult::Corner))
+        );
+    }
+
+    fn pivot_state(cx: &gpui::TestAppContext, config: PivotConfig) -> PivotState {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let columns = fixture_columns();
+        let formats = GridConfig::default().resolve_all(&columns);
+        let mut s = PivotState::new(
+            columns,
+            Arc::new(fixture_rows()),
+            formats,
+            config,
+            KeyBindings::default(),
+            focus,
+        );
+        s.bounds = Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(400.0)),
+        };
+        s
+    }
+
+    #[gpui::test]
+    fn mouse_moves_repaint_only_when_something_visible_changes(cx: &mut gpui::TestAppContext) {
+        let mut s = pivot_state(cx, two_level_config());
+        let hdr = s.header_height();
+        let at = |x: f32, y: f32| gpui::point(px(x), px(y));
+        let cell_y = hdr + s.row_height * 1.5;
+        let cell_x = s.row_header_width + 20.0;
+        // Entering the data area from nowhere: nothing painted changes.
+        assert!(!s.handle_mouse_move_repaints(at(cell_x, cell_y), false));
+        // Cell to cell: still nothing.
+        assert!(!s.handle_mouse_move_repaints(
+            at(cell_x + s.value_col_width, cell_y + s.row_height),
+            false
+        ));
+        // Onto a sortable header: the hover hint appears.
+        assert!(s.handle_mouse_move_repaints(at(cell_x, hdr - 4.0), false));
+        assert!(!s.handle_mouse_move_repaints(at(cell_x + 2.0, hdr - 4.0), false));
+        // Back to a cell: the hint goes away.
+        assert!(s.handle_mouse_move_repaints(at(cell_x, cell_y), false));
+        // A drag-selection repaints as the rectangle grows.
+        s.handle_mouse_down(at(cell_x, cell_y), false);
+        assert!(s.handle_mouse_move_repaints(at(cell_x, cell_y + s.row_height), true));
+        assert!(s.handle_mouse_up_repaints());
+        assert!(!s.handle_mouse_up_repaints());
+    }
+
+    #[gpui::test]
+    fn built_in_menu_skips_the_source_row_scan(cx: &mut gpui::TestAppContext) {
+        struct Provider;
+        impl crate::pivot::context_menu::PivotContextMenuProvider for Provider {
+            fn menu_items(&self, request: &PivotContextMenuRequest) -> Vec<PivotMenuItem> {
+                vec![PivotMenuItem::action(
+                    "count",
+                    request.source_row_count().to_string(),
+                )]
+            }
+        }
+        let mut s = pivot_state(cx, two_level_config());
+        let hit = PivotHitResult::Cell { row: 0, col: 0 };
+        let anchor = gpui::point(px(0.0), px(0.0));
+        s.open_context_menu(hit, anchor);
+        let menu = s.menu.as_ref().unwrap();
+        assert!(menu.request.source_row_indices.is_empty());
+        assert!(
+            !menu.drill.is_empty(),
+            "drill-through still works by filters"
+        );
+
+        s.set_context_menu_provider(Provider);
+        s.open_context_menu(hit, anchor);
+        let menu = s.menu.as_ref().unwrap();
+        // Row 0 is the Asia group header (all columns): Asia's 2023 rows.
+        let expected = s.source_rows_for(menu.keys.0, menu.keys.1);
+        assert!(!expected.is_empty());
+        assert_eq!(menu.request.source_row_indices, expected);
     }
 }

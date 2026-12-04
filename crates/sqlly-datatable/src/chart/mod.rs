@@ -9,6 +9,7 @@
 //! Grid tab (see [`ChartState::request_navigate_at`]).
 
 pub mod config;
+mod layout;
 pub mod model;
 mod paint;
 pub(crate) mod sidebar;

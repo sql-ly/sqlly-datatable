@@ -6,7 +6,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "12.0.0"
+version = "13.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.96.0"
@@ -25,16 +25,13 @@ expect_used = "warn"
 # nitpicks via `cargo clippy --workspace --all-targets -- -W clippy::pedantic`
 # when cleaning up an area, but don't block the build on it.
 
-# GPUI Kit (the renamed/reorganized longbridge/gpui-component distribution):
-# `gpui-component` 0.6.x on crates.io builds against `gpui-pre` 0.3.x — a
-# registry publication of the zed git `main` gpui API (the API this source
-# was already ported to: Anchor, focus(window, cx), TextAlign paint). The
-# rename trick (`gpui = { package = "gpui-pre" }`) keeps our code importing
-# `gpui::…` unchanged while the whole graph unifies on gpui-pre. Everything
-# now resolves from the registry — no [patch.crates-io] section — which also
-# restores `cargo package` / `cargo publish` for the member crate. Icon SVGs
-# moved from the retired `gpui-component-assets` (last release 0.5.1) to
-# `gpui-kit-assets`.
+# GPUI Kit: `gpui-component` on crates.io builds against `gpui-pre`, the
+# registry publication of zed's gpui. The rename (`gpui = { package =
+# "gpui-pre" }`) keeps our code importing `gpui::…` while the whole graph
+# unifies on gpui-pre. `gpui-component` pins `gpui-pre` exactly (`=0.3.x`), so
+# these three always move together — and together with the SQLLY app, which
+# links the same versions (bumping them here alone breaks its build). Icon
+# SVGs come from `gpui-kit-assets`.
 [workspace.dependencies]
 gpui = { package = "gpui-pre", version = "0.3.14" }
 gpui-component = "0.11.0"
@@ -47,3 +44,7 @@ opt-level = 1
 [profile.release]
 opt-level = 3
 lto = "thin"
+# One codegen unit lets LLVM inline across the whole crate (the paint and
+# format hot paths cross module boundaries). Slower release builds, faster
+# binary; affects only binaries built from this workspace (the sample).
+codegen-units = 1

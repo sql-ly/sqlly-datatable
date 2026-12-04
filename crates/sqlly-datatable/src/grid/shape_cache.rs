@@ -1,113 +1,223 @@
-//! Shaped cell text retained across frames.
+//! Finished cell paint retained across frames.
 //!
-//! The painter shapes every visible cell on every frame. gpui's own line
-//! cache makes a repeat shape cheap, but not free: the text is re-hashed
-//! and re-compared, a `SharedString` is allocated per call, and a cell that
-//! overflows its column shapes three times (full, ellipsis, fitted). Keeping
-//! the finished [`ShapedLine`] per cell turns a steady scroll into one hash
-//! and one map lookup per cell; only rows entering the viewport shape.
+//! Each frame the painter needs, for every visible cell, its shaped text,
+//! where that text sits in the cell, any value-label suffix, and the
+//! conditional-formatting effect. Producing those means formatting the value,
+//! resolving labels, styling spans, and shaping, which is far more work than
+//! drawing. This cache keeps the finished result per `(source row, column)`
+//! so a steady frame (scrolling, hovering, selecting) pays one map lookup per
+//! visible cell and formats nothing.
 //!
-//! Entries are validated by a fingerprint of everything the shape depends
-//! on (text, color, face, size, box width, syntax spans), so no explicit
-//! invalidation is needed when data, formats, theme, or widths change: the
-//! fingerprint misses and the cell reshapes.
+//! Validity comes from two keys rather than explicit invalidation:
+//!
+//! * a per-frame **stamp** over every input shared by all cells (theme,
+//!   font, formats, conditional rules and statistics, text styler, the
+//!   active translator, the grid's data generation): when it changes, every
+//!   entry is dropped; and
+//! * a per-entry **value fingerprint** plus the column width, so an edited
+//!   cell or a resized column reshapes only what changed.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
 
-use gpui::{Hsla, ShapedLine};
+use gpui::ShapedLine;
 
-/// Upper bound on retained cells; the map is cleared when it is reached, so
-/// a long scroll through a wide result set cannot grow memory without limit.
-const MAX_ENTRIES: usize = 50_000;
+use crate::conditional::CellEffect;
+use crate::data::CellValue;
+use crate::fxhash::{FxHashMap, FxHasher};
 
-struct Entry {
-    fingerprint: u64,
-    shaped: Option<Arc<ShapedLine>>,
+/// Entries kept beyond what the last two frames touched. Past this the
+/// cache drops everything not painted recently, so a long scroll through a
+/// wide result set cannot grow memory without limit.
+const MAX_CELLS: usize = 32_768;
+
+/// Bytes of a text value fed to its fingerprint. The painter never shows
+/// more than the visible prefix of a cell (a few thousand characters at
+/// most), so a long document is fingerprinted by its length and leading
+/// bytes rather than hashed in full every frame.
+const FINGERPRINT_TEXT_BYTES: usize = 16 * 1024;
+
+/// Everything the painter needs for one cell, minus its position.
+#[derive(Clone)]
+pub(crate) struct CellPaint {
+    /// Conditional-formatting effect (fills, bar, text color, bold).
+    pub(crate) effect: Option<CellEffect>,
+    /// The cell holds no value (paints the null placeholder).
+    pub(crate) is_null: bool,
+    /// Shaped, width-fitted text; `None` when the column is too narrow.
+    pub(crate) text: Option<ShapedLine>,
+    /// Text x offset from the cell's left edge (alignment applied).
+    pub(crate) text_x: f32,
+    /// Value-label suffix and its x offset from the cell's left edge.
+    pub(crate) suffix: Option<(ShapedLine, f32)>,
 }
 
+struct CellEntry {
+    value: u64,
+    width_bits: u32,
+    last_frame: u64,
+    paint: CellPaint,
+}
+
+struct HeaderEntry {
+    name: u64,
+    width_bits: u32,
+    shaped: Option<ShapedLine>,
+}
+
+/// Per-grid cache of finished cell paint, row-number labels, and header
+/// labels. Owned by [`crate::GridState`] and only touched during prepaint,
+/// so it needs no locking.
 #[derive(Default)]
-pub(crate) struct ShapeCache {
-    entries: Mutex<HashMap<(usize, usize), Entry>>,
+pub(crate) struct PaintCache {
+    stamp: u64,
+    frame: u64,
+    cells: FxHashMap<(usize, usize), CellEntry>,
+    row_numbers: FxHashMap<usize, ShapedLine>,
+    headers: FxHashMap<usize, HeaderEntry>,
 }
 
-impl std::fmt::Debug for ShapeCache {
+impl std::fmt::Debug for PaintCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = self.entries.lock().map(|m| m.len()).unwrap_or(0);
-        f.debug_struct("ShapeCache").field("entries", &len).finish()
+        f.debug_struct("PaintCache")
+            .field("cells", &self.cells.len())
+            .field("row_numbers", &self.row_numbers.len())
+            .field("headers", &self.headers.len())
+            .finish()
     }
 }
 
-impl ShapeCache {
-    /// The shaped line for the cell at `key` (source row, column), shaping
-    /// with `shape` when the cached entry is missing or its fingerprint
-    /// differs.
-    pub(crate) fn get_or_shape(
-        &self,
+impl PaintCache {
+    /// Start a frame. A changed `stamp` (any shared paint input changed)
+    /// empties the cache.
+    pub(crate) fn begin_frame(&mut self, stamp: u64) {
+        if stamp != self.stamp {
+            self.stamp = stamp;
+            self.cells.clear();
+            self.row_numbers.clear();
+            self.headers.clear();
+        }
+        self.frame += 1;
+        if self.cells.len() > MAX_CELLS {
+            let keep_from = self.frame.saturating_sub(2);
+            self.cells.retain(|_, entry| entry.last_frame >= keep_from);
+        }
+        if self.row_numbers.len() > MAX_CELLS / 8 {
+            self.row_numbers.clear();
+        }
+    }
+
+    /// The finished paint for the cell at `key`, building it with `build`
+    /// when missing or when the value or column width changed.
+    pub(crate) fn cell(
+        &mut self,
         key: (usize, usize),
-        fingerprint: u64,
+        value: u64,
+        width: f32,
+        build: impl FnOnce() -> CellPaint,
+    ) -> &CellPaint {
+        let frame = self.frame;
+        let width_bits = width.to_bits();
+        let entry = self.cells.entry(key).or_insert_with(|| CellEntry {
+            // Never matches a real fingerprint-and-width pair below, because
+            // `paint` is rebuilt whenever this entry was freshly inserted.
+            value: !value,
+            width_bits,
+            last_frame: frame,
+            paint: CellPaint {
+                effect: None,
+                is_null: false,
+                text: None,
+                text_x: 0.0,
+                suffix: None,
+            },
+        });
+        if entry.value != value || entry.width_bits != width_bits {
+            entry.paint = build();
+            entry.value = value;
+            entry.width_bits = width_bits;
+        }
+        entry.last_frame = frame;
+        &entry.paint
+    }
+
+    /// The shaped row-number label for `number`.
+    pub(crate) fn row_number(
+        &mut self,
+        number: usize,
+        shape: impl FnOnce() -> ShapedLine,
+    ) -> &ShapedLine {
+        self.row_numbers.entry(number).or_insert_with(shape)
+    }
+
+    /// The shaped header label for column `col` named `name`, fitted to
+    /// `width`.
+    pub(crate) fn header(
+        &mut self,
+        col: usize,
+        name: &str,
+        width: f32,
         shape: impl FnOnce() -> Option<ShapedLine>,
-    ) -> Option<Arc<ShapedLine>> {
-        if let Ok(map) = self.entries.lock() {
-            if let Some(entry) = map.get(&key) {
-                if entry.fingerprint == fingerprint {
-                    return entry.shaped.clone();
-                }
-            }
+    ) -> Option<&ShapedLine> {
+        let name_hash = fingerprint_str(name);
+        let width_bits = width.to_bits();
+        let entry = self.headers.entry(col).or_insert_with(|| HeaderEntry {
+            name: !name_hash,
+            width_bits,
+            shaped: None,
+        });
+        if entry.name != name_hash || entry.width_bits != width_bits {
+            entry.shaped = shape();
+            entry.name = name_hash;
+            entry.width_bits = width_bits;
         }
-        let shaped = shape().map(Arc::new);
-        if let Ok(mut map) = self.entries.lock() {
-            if map.len() >= MAX_ENTRIES {
-                map.clear();
-            }
-            map.insert(
-                key,
-                Entry {
-                    fingerprint,
-                    shaped: shaped.clone(),
-                },
-            );
-        }
-        shaped
+        entry.shaped.as_ref()
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.lock().map(|m| m.len()).unwrap_or(0)
+    pub(crate) fn cell_count(&self) -> usize {
+        self.cells.len()
     }
 }
 
-/// Fingerprint of every input the shaped line depends on. `spans` are
-/// identified by address and length: the span cache hands out the same
-/// `Arc` while a cell's visible prefix is unchanged, and a recomputed
-/// (equal) span set merely costs one reshape.
-pub(crate) fn fingerprint(
-    text: &str,
-    color: Hsla,
-    max_w: f32,
-    italic: bool,
-    bold: bool,
-    font_size: f32,
-    spans: Option<&[crate::text_style::TextSpan]>,
-) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    color.h.to_bits().hash(&mut h);
-    color.s.to_bits().hash(&mut h);
-    color.l.to_bits().hash(&mut h);
-    color.a.to_bits().hash(&mut h);
-    max_w.to_bits().hash(&mut h);
-    italic.hash(&mut h);
-    bold.hash(&mut h);
-    font_size.to_bits().hash(&mut h);
-    match spans {
-        Some(s) => {
-            (s.as_ptr() as usize).hash(&mut h);
-            s.len().hash(&mut h);
+/// Fingerprint of a cell value, bounded for long text (see
+/// [`FINGERPRINT_TEXT_BYTES`]).
+pub(crate) fn fingerprint_value(value: &CellValue) -> u64 {
+    let mut h = FxHasher::default();
+    match value {
+        CellValue::None => 0u8.hash(&mut h),
+        CellValue::Boolean(b) => {
+            1u8.hash(&mut h);
+            b.hash(&mut h);
         }
-        None => 0usize.hash(&mut h),
+        CellValue::Integer(v) => {
+            2u8.hash(&mut h);
+            v.hash(&mut h);
+        }
+        CellValue::Decimal(v) => {
+            3u8.hash(&mut h);
+            v.to_bits().hash(&mut h);
+        }
+        CellValue::ExactDecimal(d) => {
+            4u8.hash(&mut h);
+            d.as_str().hash(&mut h);
+        }
+        CellValue::Text(s) => {
+            5u8.hash(&mut h);
+            s.len().hash(&mut h);
+            let bytes = s.as_bytes();
+            h.write(&bytes[..bytes.len().min(FINGERPRINT_TEXT_BYTES)]);
+        }
+        CellValue::Date(v) => {
+            6u8.hash(&mut h);
+            v.hash(&mut h);
+        }
     }
+    h.finish()
+}
+
+fn fingerprint_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    s.hash(&mut h);
     h.finish()
 }
 
@@ -115,96 +225,78 @@ pub(crate) fn fingerprint(
 mod tests {
     use super::*;
 
-    #[test]
-    fn repeat_lookup_with_same_fingerprint_does_not_reshape() {
-        let cache = ShapeCache::default();
-        let mut shapes = 0;
-        let first = cache.get_or_shape((3, 1), 42, || {
-            shapes += 1;
-            Some(ShapedLine::default())
-        });
-        let second = cache.get_or_shape((3, 1), 42, || {
-            shapes += 1;
-            Some(ShapedLine::default())
-        });
-        assert_eq!(shapes, 1);
-        match (first, second) {
-            (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a, &b)),
-            other => panic!("expected two cached lines, got {other:?}"),
+    fn paint() -> CellPaint {
+        CellPaint {
+            effect: None,
+            is_null: false,
+            text: Some(ShapedLine::default()),
+            text_x: 8.0,
+            suffix: None,
         }
     }
 
     #[test]
-    fn changed_fingerprint_reshapes_and_replaces() {
-        let cache = ShapeCache::default();
-        let mut shapes = 0;
-        cache.get_or_shape((0, 0), 1, || {
-            shapes += 1;
-            Some(ShapedLine::default())
-        });
-        cache.get_or_shape((0, 0), 2, || {
-            shapes += 1;
-            Some(ShapedLine::default())
-        });
-        assert_eq!(shapes, 2);
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn none_results_are_cached_too() {
-        let cache = ShapeCache::default();
-        let mut shapes = 0;
-        for _ in 0..2 {
-            let got = cache.get_or_shape((0, 0), 7, || {
-                shapes += 1;
-                None
+    fn steady_lookups_build_once() {
+        let mut cache = PaintCache::default();
+        let mut builds = 0;
+        for _ in 0..3 {
+            cache.begin_frame(7);
+            cache.cell((3, 1), 42, 100.0, || {
+                builds += 1;
+                paint()
             });
-            assert!(got.is_none());
         }
-        assert_eq!(shapes, 1);
+        assert_eq!(builds, 1);
     }
 
     #[test]
-    fn cache_is_cleared_at_the_entry_cap() {
-        let cache = ShapeCache::default();
-        for i in 0..MAX_ENTRIES {
-            cache.get_or_shape((i, 0), 0, || Some(ShapedLine::default()));
-        }
-        assert_eq!(cache.len(), MAX_ENTRIES);
-        cache.get_or_shape((MAX_ENTRIES, 0), 0, || Some(ShapedLine::default()));
-        assert_eq!(cache.len(), 1);
+    fn value_width_or_stamp_changes_rebuild() {
+        let mut cache = PaintCache::default();
+        let mut builds = 0;
+        let mut look = |cache: &mut PaintCache, stamp, value, width| {
+            cache.begin_frame(stamp);
+            cache.cell((0, 0), value, width, || {
+                builds += 1;
+                paint()
+            });
+        };
+        look(&mut cache, 1, 10, 100.0);
+        look(&mut cache, 1, 11, 100.0); // edited value
+        look(&mut cache, 1, 11, 120.0); // resized column
+        look(&mut cache, 2, 11, 120.0); // theme/format/data change
+        look(&mut cache, 2, 11, 120.0); // steady
+        assert_eq!(builds, 4);
+        assert_eq!(cache.cell_count(), 1);
     }
 
     #[test]
-    fn fingerprint_tracks_every_shaping_input() {
-        let base = fingerprint("a", gpui::black(), 10.0, false, false, 12.0, None);
-        assert_eq!(
-            base,
-            fingerprint("a", gpui::black(), 10.0, false, false, 12.0, None)
-        );
+    fn stale_entries_are_dropped_past_the_cap() {
+        let mut cache = PaintCache::default();
+        cache.begin_frame(1);
+        for row in 0..MAX_CELLS + 10 {
+            cache.cell((row, 0), 1, 10.0, paint);
+        }
+        // Three frames later, only what those frames touched survives.
+        for _ in 0..3 {
+            cache.begin_frame(1);
+            cache.cell((0, 0), 1, 10.0, paint);
+        }
+        assert!(cache.cell_count() <= 2);
+    }
+
+    #[test]
+    fn long_text_fingerprint_is_bounded_but_sees_length_and_prefix() {
+        let long = "x".repeat(FINGERPRINT_TEXT_BYTES * 4);
+        let a = fingerprint_value(&CellValue::Text(long.clone()));
+        let mut longer = long.clone();
+        longer.push('y');
+        assert_ne!(a, fingerprint_value(&CellValue::Text(longer)));
+        let mut changed_prefix = long;
+        changed_prefix.replace_range(0..1, "z");
+        assert_ne!(a, fingerprint_value(&CellValue::Text(changed_prefix)));
         assert_ne!(
-            base,
-            fingerprint("b", gpui::black(), 10.0, false, false, 12.0, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint("a", gpui::white(), 10.0, false, false, 12.0, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint("a", gpui::black(), 11.0, false, false, 12.0, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint("a", gpui::black(), 10.0, true, false, 12.0, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint("a", gpui::black(), 10.0, false, true, 12.0, None)
-        );
-        assert_ne!(
-            base,
-            fingerprint("a", gpui::black(), 10.0, false, false, 13.0, None)
+            fingerprint_value(&CellValue::Integer(1)),
+            fingerprint_value(&CellValue::Date(1))
         );
     }
 }

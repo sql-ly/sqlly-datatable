@@ -35,63 +35,192 @@ pub(crate) enum ColumnRole {
     Other,
 }
 
-/// Classify one column by scanning its cells. NULLs and blank strings are
-/// ignored (they become gaps); an all-NULL column is `Other` — there is no
-/// honest way to know what it would have held.
-pub(crate) fn classify_column(index: usize, rows: &[Vec<CellValue>]) -> ColumnRole {
-    let mut non_null = 0usize;
-    let mut numeric = 0usize;
-    let mut texty = false;
-    for row in rows {
-        let Some(value) = row.get(index) else {
-            continue;
-        };
+/// Running tallies behind one column's [`ColumnRole`].
+#[derive(Debug, Default, Clone, Copy)]
+struct RoleStats {
+    non_null: usize,
+    numeric: usize,
+    texty: bool,
+}
+
+impl RoleStats {
+    fn observe(&mut self, value: &CellValue) {
         match value {
             CellValue::None => {}
             CellValue::Text(s) if s.trim().is_empty() => {}
             other => {
-                non_null += 1;
+                self.non_null += 1;
                 if numeric_cell(other).is_some() {
-                    numeric += 1;
+                    self.numeric += 1;
                 }
                 if matches!(other, CellValue::Text(_)) {
-                    texty = true;
+                    self.texty = true;
                 }
             }
         }
     }
-    if non_null == 0 {
-        ColumnRole::Other
-    } else if numeric == non_null {
-        ColumnRole::Numeric
-    } else if texty {
-        ColumnRole::Label
-    } else {
-        ColumnRole::Other
-    }
-}
 
-/// A cell rendered as a category label.
-pub(crate) fn label_text(value: Option<&CellValue>) -> String {
-    match value {
-        None | Some(CellValue::None) => "NULL".to_string(),
-        Some(CellValue::Boolean(b)) => crate::localization::text(if *b {
-            "datatable.chart.category.true"
+    fn role(self) -> ColumnRole {
+        if self.non_null == 0 {
+            ColumnRole::Other
+        } else if self.numeric == self.non_null {
+            ColumnRole::Numeric
+        } else if self.texty {
+            ColumnRole::Label
         } else {
-            "datatable.chart.category.false"
-        }),
-        Some(CellValue::Integer(v)) => v.to_string(),
-        Some(CellValue::Decimal(v)) => v.to_string(),
-        Some(CellValue::ExactDecimal(d)) => d.to_string(),
-        Some(CellValue::Date(v)) => v.to_string(),
-        Some(CellValue::Text(s)) => s.clone(),
+            ColumnRole::Other
+        }
     }
 }
 
-/// Whether column `index` is entirely numeric over `rows` — drives the
-/// sidebar's Values list.
-pub(crate) fn is_numeric_column(index: usize, rows: &[Vec<CellValue>]) -> bool {
-    classify_column(index, rows) == ColumnRole::Numeric
+/// Classify one column by scanning its cells. NULLs and blank strings are
+/// ignored (they become gaps); an all-NULL column is `Other` — there is no
+/// honest way to know what it would have held.
+pub(crate) fn classify_column(index: usize, rows: &[Vec<CellValue>]) -> ColumnRole {
+    let mut stats = RoleStats::default();
+    for value in rows.iter().filter_map(|row| row.get(index)) {
+        stats.observe(value);
+    }
+    stats.role()
+}
+
+/// Classifies every column of rows that arrive one at a time, so a streamed
+/// source never has to keep its sample rows. Feed it the first
+/// [`MAX_SOURCE_ROWS`] rows (it ignores the rest).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RoleClassifier {
+    stats: Vec<RoleStats>,
+    rows: usize,
+}
+
+impl RoleClassifier {
+    /// A classifier for at least `columns` columns (wider rows add more).
+    pub(crate) fn new(columns: usize) -> Self {
+        Self {
+            stats: vec![RoleStats::default(); columns],
+            rows: 0,
+        }
+    }
+
+    /// Count one row. Returns whether the classifier wants more rows.
+    pub(crate) fn add(&mut self, row: &[CellValue]) -> bool {
+        if self.rows >= MAX_SOURCE_ROWS {
+            return false;
+        }
+        if row.len() > self.stats.len() {
+            self.stats.resize(row.len(), RoleStats::default());
+        }
+        for (stats, value) in self.stats.iter_mut().zip(row) {
+            stats.observe(value);
+        }
+        self.rows += 1;
+        self.rows < MAX_SOURCE_ROWS
+    }
+
+    /// The role of every column seen.
+    pub(crate) fn finish(self) -> Vec<ColumnRole> {
+        self.stats.into_iter().map(RoleStats::role).collect()
+    }
+}
+
+/// The roles of `columns` (or more, when rows are wider) decided from the
+/// first [`MAX_SOURCE_ROWS`] of `rows`.
+pub(crate) fn classify_rows(columns: usize, rows: &[Vec<CellValue>]) -> Vec<ColumnRole> {
+    let mut classifier = RoleClassifier::new(columns);
+    for row in rows {
+        if !classifier.add(row) {
+            break;
+        }
+    }
+    classifier.finish()
+}
+
+/// How category labels render: dates through the column's date format,
+/// NULLs as the grid's NULL placeholder, booleans localized. Built once per
+/// extraction (and carried by drills), never per row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LabelFormat {
+    /// The column's resolved format; only its date format is used.
+    resolved: crate::config::ResolvedColumnFormat,
+    null: String,
+    true_text: String,
+    false_text: String,
+}
+
+impl LabelFormat {
+    /// The label format for source column `index`: the grid's default
+    /// resolved format for its kind (the chart has no host formats).
+    pub(crate) fn for_column(columns: &[Column], index: usize) -> Self {
+        let kind = columns
+            .get(index)
+            .map_or(crate::data::ColumnKind::None, |c| c.kind);
+        let resolved = crate::config::GridConfig::default().resolve(index, kind);
+        Self {
+            null: null_label(resolved.null.text.clone()),
+            true_text: crate::localization::text("datatable.chart.category.true"),
+            false_text: crate::localization::text("datatable.chart.category.false"),
+            resolved,
+        }
+    }
+
+    /// Replace `out` with the label for `value` (a missing cell reads as
+    /// NULL). Reusing `out` keeps labelling free of allocations.
+    pub(crate) fn write(&self, value: Option<&CellValue>, out: &mut String) {
+        use std::fmt::Write as _;
+        out.clear();
+        match value {
+            None | Some(CellValue::None) => out.push_str(&self.null),
+            Some(CellValue::Boolean(b)) => out.push_str(if *b {
+                &self.true_text
+            } else {
+                &self.false_text
+            }),
+            Some(CellValue::Integer(v)) => {
+                let _ = write!(out, "{v}");
+            }
+            Some(CellValue::Decimal(v)) => {
+                let _ = write!(out, "{v}");
+            }
+            Some(CellValue::ExactDecimal(d)) => {
+                let _ = write!(out, "{d}");
+            }
+            Some(date @ CellValue::Date(_)) => {
+                crate::format::format_cell_into(date, &self.resolved, out);
+            }
+            Some(CellValue::Text(s)) => out.push_str(s),
+        }
+    }
+
+    /// The label for `value` as an owned string.
+    pub(crate) fn text(&self, value: Option<&CellValue>) -> String {
+        let mut out = String::new();
+        self.write(value, &mut out);
+        out
+    }
+}
+
+/// The NULL category label: a host translation of
+/// `datatable.chart.category.null` when the installed translator has one,
+/// else the grid's NULL placeholder (`default`).
+fn null_label(default: String) -> String {
+    const KEY: &str = "datatable.chart.category.null";
+    let translated = crate::localization::text(KEY);
+    if translated == KEY {
+        default
+    } else {
+        translated
+    }
+}
+
+/// A cell rendered as a category label with the default [`LabelFormat`] of
+/// a column of the cell's own kind.
+#[cfg(test)]
+pub(crate) fn label_text(value: Option<&CellValue>) -> String {
+    let kind = match value {
+        Some(CellValue::Date(_)) => crate::data::ColumnKind::Date,
+        _ => crate::data::ColumnKind::Text,
+    };
+    LabelFormat::for_column(&[Column::new("", kind, 0.0)], 0).text(value)
 }
 
 /// One charted series: the column it came from and its per-category values
@@ -122,7 +251,7 @@ pub struct ChartData {
     /// More numeric columns existed than [`super::config::MAX_SERIES`] allows.
     pub series_truncated: bool,
     /// Ordering aggregated categories by value met more distinct categories
-    /// than [`super::stream::MAX_TRACKED_CATEGORIES`]; later ones were left
+    /// than `MAX_TRACKED_CATEGORIES`; later ones were left
     /// out of the ranking.
     pub categories_capped: bool,
     /// Set when a line, area, or scatter chart of more rows than `top_n`
@@ -157,7 +286,7 @@ impl ChartData {
     /// The value axis for this data under `kind`. Bars, areas, and histograms
     /// force a zero floor (and ceiling, for all-negative data) so bar length
     /// stays proportional to value; lines scale to the data range. (The paint
-    /// path goes through [`super::paint::axis_for`], which sees only the
+    /// path goes through `axis_for`, which sees only the
     /// legend-visible series.)
     #[must_use]
     pub fn axis(&self, kind: ChartKind) -> AxisScale {
@@ -369,35 +498,64 @@ impl AxisScale {
         }
         ((v - self.min) / span).clamp(0.0, 1.0)
     }
+
+    /// The label for tick `t` of this axis (see [`format_tick_step`]).
+    #[must_use]
+    pub fn tick_label(&self, t: f64) -> String {
+        format_tick_step(t, self.step)
+    }
 }
 
 /// Format an axis tick label, abbreviating thousands/millions/billions.
 #[must_use]
 pub fn format_tick(v: f64) -> String {
+    format_tick_step(v, 0.0)
+}
+
+/// [`format_tick`] for a tick on an axis whose ticks are `step` apart: keeps
+/// enough decimals after abbreviating that neighbouring ticks never print
+/// the same label (`1,000,100` → `1.0001M`, not `1M`). A `step` of zero (or
+/// non-finite) uses the default three decimals.
+#[must_use]
+pub fn format_tick_step(v: f64, step: f64) -> String {
     let abs = v.abs();
-    if abs >= 1e9 {
-        crate::localization::format(
-            "datatable.chart.axis.billions",
-            &[("value", &trim_float(v / 1e9))],
-        )
+    let (scale, key) = if abs >= 1e9 {
+        (1e9, Some("datatable.chart.axis.billions"))
     } else if abs >= 1e6 {
-        crate::localization::format(
-            "datatable.chart.axis.millions",
-            &[("value", &trim_float(v / 1e6))],
-        )
+        (1e6, Some("datatable.chart.axis.millions"))
     } else if abs >= 1e3 {
-        crate::localization::format(
-            "datatable.chart.axis.thousands",
-            &[("value", &trim_float(v / 1e3))],
-        )
+        (1e3, Some("datatable.chart.axis.thousands"))
     } else {
-        trim_float(v)
+        (1.0, None)
+    };
+    let decimals = decimals_for_step(step / scale);
+    let value = trim_float(v / scale, decimals);
+    match key {
+        Some(key) => crate::localization::format(key, &[("value", &value)]),
+        None => value,
     }
 }
 
-/// `v` to at most three decimals, trailing zeros trimmed, `-0` normalized.
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.3}");
+/// Fraction digits needed to tell values `step` apart: at least three (the
+/// historical default), at most nine.
+fn decimals_for_step(step: f64) -> usize {
+    if !step.is_finite() || step <= 0.0 {
+        return 3;
+    }
+    // `-log10(step)` rounded up, with a little slack for steps such as 0.1
+    // that are not exact in binary.
+    let needed = (-step.log10() - 1e-9).ceil();
+    if needed <= 3.0 {
+        3
+    } else {
+        (needed as usize).min(9)
+    }
+}
+
+/// `v` to at most `decimals` decimals, trailing zeros trimmed, `-0`
+/// normalized.
+fn trim_float(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" {
         "0".to_string()
@@ -426,23 +584,38 @@ impl HistogramBins {
     /// as axis ticks ("0–10", "1.5K–2K").
     #[must_use]
     pub fn label(&self, index: usize) -> String {
+        // The fields are public, so tolerate inconsistent edges instead of
+        // panicking on an index.
+        let (Some(&lo), Some(&hi)) = (self.edges.get(index), self.edges.get(index + 1)) else {
+            return String::new();
+        };
+        let width = self.bin_width();
         format!(
             "{}\u{2013}{}",
-            format_tick(self.edges[index]),
-            format_tick(self.edges[index + 1])
+            format_tick_step(lo, width),
+            format_tick_step(hi, width)
         )
+    }
+
+    /// The width of one bin (bins are uniform), or 0 without edges.
+    #[must_use]
+    pub fn bin_width(&self) -> f64 {
+        match (self.edges.first(), self.edges.get(1)) {
+            (Some(&a), Some(&b)) => b - a,
+            _ => 0.0,
+        }
     }
 
     /// The bin index containing `value`, clamped into range (the last bin is
     /// closed on the right). Used by click-to-navigate to resolve a bin.
     #[must_use]
     pub fn bin_for(&self, value: f64) -> usize {
-        let bins = self.counts.len();
+        let bins = self.counts.len().min(self.edges.len().saturating_sub(1));
         if bins == 0 {
             return 0;
         }
         let first = self.edges[0];
-        let width = self.edges[1] - first;
+        let width = self.bin_width();
         if width <= 0.0 || !width.is_finite() {
             return 0;
         }
@@ -470,9 +643,11 @@ pub fn histogram_bins(values: &[f64]) -> Option<HistogramBins> {
         count += 1;
     }
     let layout = histogram_layout(min, max, count)?;
-    let mut counts = vec![0usize; layout.edges.len() - 1];
+    let mut counts = vec![0usize; layout.bins()];
     for &value in values.iter().filter(|v| v.is_finite()) {
-        counts[layout.bin_for(value)] += 1;
+        if let Some(count) = counts.get_mut(layout.bin_for(value)) {
+            *count += 1;
+        }
     }
     Some(HistogramBins {
         edges: layout.edges,
@@ -534,8 +709,16 @@ pub(crate) struct HistogramLayout {
 impl HistogramLayout {
     /// The bin `value` falls in, clamped into range.
     pub(crate) fn bin_for(&self, value: f64) -> usize {
-        let bins = self.edges.len() - 1;
+        let bins = self.edges.len().saturating_sub(1);
+        if bins == 0 {
+            return 0;
+        }
         (((value - self.first) / self.width).floor() as isize).clamp(0, bins as isize - 1) as usize
+    }
+
+    /// How many bins the layout has.
+    pub(crate) fn bins(&self) -> usize {
+        self.edges.len().saturating_sub(1)
     }
 }
 
@@ -780,6 +963,19 @@ mod tests {
         for (input, expected) in [(0.7, 1.0), (1.0, 1.0), (1.4, 2.0), (4.0, 5.0), (6.0, 10.0)] {
             assert_eq!(nice_num(input, false), expected, "ceil({input})");
         }
+    }
+
+    #[test]
+    fn tick_labels_stay_distinct_on_fine_axes() {
+        let axis = AxisScale {
+            min: 1_000_000.0,
+            max: 1_000_400.0,
+            step: 100.0,
+        };
+        let labels: Vec<String> = axis.ticks().iter().map(|&t| axis.tick_label(t)).collect();
+        assert_eq!(labels, ["1M", "1.0001M", "1.0002M", "1.0003M", "1.0004M"]);
+        assert_eq!(format_tick_step(0.5, 0.5), "0.5");
+        assert_eq!(format_tick_step(0.00002, 0.00001), "0.00002");
     }
 
     #[test]

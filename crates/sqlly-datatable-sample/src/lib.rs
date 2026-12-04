@@ -6,8 +6,8 @@
 //! to registry `gpui` — the web backend exists only on zed's git `main`.)
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, Window, WindowBounds,
-    WindowOptions,
+    actions, div, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, KeyBinding,
+    Window, WindowBounds, WindowOptions,
 };
 use sqlly_datatable::{
     AggregationFn, ChartAggregate, ChartConfig, ChartKind, ChartOrder, Column, ColumnKind,
@@ -16,6 +16,8 @@ use sqlly_datatable::{
     PivotContextMenuProvider, PivotContextMenuRequest, PivotMenuItem, PivotState, SidebarMode,
     SqllyDataTable, SqllyDataTableBuilder,
 };
+
+actions!(sample, [Quit]);
 
 /// Which single view the sample embeds, from `--embedded <grid|pivot|chart>`
 /// (or `--embedded=<view>`, or `SQLLY_SAMPLE_EMBED=<view>`). `None` runs the
@@ -78,6 +80,9 @@ pub fn init_and_open(cx: &mut App) {
     let config = sample_config(&data);
 
     sqlly_datatable::init(cx);
+    // The grid leaves application shortcuts to its host.
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.activate(true);
 
     let embedded = embedded_view();
@@ -329,7 +334,7 @@ const MARKER_COLUMNS: [&str; 6] = [
     "to",
     "show",
     "horizontal",
-    "virturalizion",
+    "virtualization",
 ];
 
 /// Number of randomized columns after the markers, cycling datetime / text /
@@ -582,8 +587,8 @@ fn sample_data() -> GridData {
     #[cfg(target_family = "wasm")]
     let row_count: usize = DEFAULT_SAMPLE_ROWS;
 
-    // Deterministic pseudo-random generator — enough variety across 500k
-    // rows without pulling in the `rand` crate.
+    // Deterministic pseudo-random generator — enough variety across a large
+    // sample without pulling in the `rand` crate.
     let mut rng = Lcg::new(0x0123_4567_89AB_CDEF);
     // Per-(day, location) sequential receipt counter, per the receipt format
     // {region:4}{location:4}{yyyyMMdd}{seq:08}.
@@ -726,8 +731,10 @@ fn sample_data() -> GridData {
         rows.push(row);
     }
 
+    // Every row above is built with one cell per column, so this cannot
+    // fail; a sample app may panic on a broken invariant.
+    #[allow(clippy::expect_used)]
     GridData::new(columns, rows).expect("rectangular sample data")
-    // (allowed in a sample binary, not in the library)
 }
 
 /// Minimal linear-congruential generator — deterministic demo data without a

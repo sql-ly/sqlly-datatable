@@ -2,6 +2,8 @@
 //! canvas-painted chart and routes clicks into the click-to-navigate
 //! hit-testing path.
 
+use std::sync::Arc;
+
 use crate::grid::paint::grid_font;
 use crate::grid::selection::to_grid_relative;
 
@@ -24,11 +26,11 @@ pub struct ChartCanvas {
 }
 
 /// What the canvas paints this frame: a plot, or the honest empty-state
-/// message with its (theme-resolved) text color. The plot snapshot is boxed
-/// — it is far larger than the message variant.
+/// message with its (theme-resolved) text color.
 enum CanvasData {
-    /// The resolved plot snapshot (also cached on the state for hit testing).
-    Paint(Box<ChartPaint>),
+    /// The plot snapshot, shared with the state's cache (and its hit test)
+    /// rather than rebuilt per frame.
+    Paint(Arc<ChartPaint>),
     /// Nothing to chart — render this message centered.
     Empty {
         /// Human-facing explanation.
@@ -171,19 +173,15 @@ impl Render for ChartCanvas {
             .child(
                 canvas(
                     move |bounds, _window, cx| -> CanvasData {
-                        state_canvas.update(cx, |s, _cx| {
-                            if s.bounds != bounds {
-                                s.bounds = bounds;
-                            }
-                        });
+                        // O(1) per frame: the paint snapshot is cached on the
+                        // state, and the state is written only when the
+                        // canvas moved or resized.
+                        if state_canvas.read(cx).bounds != bounds {
+                            state_canvas.update(cx, |s, _cx| s.bounds = bounds);
+                        }
                         let s = state_canvas.read(cx);
-                        match s.paint_for() {
-                            Ok(paint) => {
-                                state_canvas.update(cx, |s, _cx| {
-                                    s.last_paint = Some(paint.clone());
-                                });
-                                CanvasData::Paint(Box::new(paint))
-                            }
+                        match s.paint() {
+                            Ok(paint) => CanvasData::Paint(paint),
                             // Progress and read failures always show; the
                             // "nothing to chart" hints follow `GridChrome`.
                             Err(_) if !s.empty_state_hint && s.scan_status().is_none() => {
@@ -246,7 +244,7 @@ fn start_chart_scan(
     job: super::state::ChartScanJob,
     cx: &mut Context<ChartCanvas>,
 ) {
-    let control = std::sync::Arc::clone(&job.control);
+    let control = Arc::clone(&job.control);
     let task = cx.background_executor().spawn(job.run_when_ready());
     let ticker = state.downgrade();
     cx.spawn(async move |_this, cx| {

@@ -18,7 +18,6 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::{Icon, IconName};
 
 use super::config::{ChartAggregate, ChartConfig, ChartKind, ChartOrder};
-use super::model::is_numeric_column;
 use super::state::ChartState;
 
 /// Row height of every selectable picker row.
@@ -82,6 +81,7 @@ impl ChartSidebar {
 
         let mut header = div()
             .id(SharedString::from(format!("chart-section-{id}")))
+            .debug_selector(move || format!("datatable-chart-section-{id}"))
             .flex()
             .items_center()
             .justify_between()
@@ -196,7 +196,8 @@ impl ChartSidebar {
         row.into_any_element()
     }
 
-    /// A plain action row (no selection state), e.g. "Copy SVG".
+    /// A plain action row (no selection state), e.g. "Copy SVG". Tests find
+    /// it by the debug selector `datatable-chart-action-<id>`.
     fn action_row(
         theme: &GridTheme,
         id: &'static str,
@@ -208,6 +209,7 @@ impl ChartSidebar {
         let hover_bg = theme.menu_hover_bg;
         div()
             .id(id)
+            .debug_selector(move || format!("datatable-chart-action-{id}"))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
@@ -226,33 +228,33 @@ impl ChartSidebar {
 
     /// Replace the config through the state's recompute path.
     fn configure(state: &mut ChartState, cx: &mut Context<ChartState>, config: ChartConfig) {
-        state.set_config(config);
+        state.set_config_in_background(config);
         cx.notify();
     }
 }
 
 impl Render for ChartSidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Column roles are classified once per source (not per render, which
+        // hovering alone triggers).
         let (theme, columns, config, save_handler, animations, numeric_columns, checked_values) = {
             let s = self.state.read(cx);
-            let numeric = (0..s.source_columns.len())
-                .filter(|&i| is_numeric_column(i, s.classification_rows()))
-                .collect::<Vec<_>>();
             (
                 s.theme.clone(),
                 s.source_columns.clone(),
                 s.config.clone(),
                 s.save_config_handler.clone(),
                 s.animations,
-                numeric,
+                s.numeric_columns(),
                 s.effective_value_columns(),
             )
         };
         let histogram = config.kind == ChartKind::Histogram;
 
         // -- Type section: one button per chart kind ----------------------
+        // Element ids use the position, not the (localized) label.
         let mut kind_buttons = Vec::new();
-        for kind in ChartKind::all() {
+        for (position, kind) in ChartKind::all().iter().enumerate() {
             let state_kind = self.state.clone();
             let active = config.kind == *kind;
             let border = if active {
@@ -268,7 +270,8 @@ impl Render for ChartSidebar {
             let label: SharedString = kind.label().into();
             kind_buttons.push(
                 div()
-                    .id(SharedString::from(format!("chart-kind-{}", kind.label())))
+                    .id(SharedString::from(format!("chart-kind-{position}")))
+                    .debug_selector(move || format!("datatable-chart-kind-{position}"))
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(4.0))
@@ -286,7 +289,7 @@ impl Render for ChartSidebar {
                     .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
                         let kind = *kind;
                         state_kind.update(cx, |s, cx| {
-                            s.set_kind(kind);
+                            s.set_kind_in_background(kind);
                             cx.notify();
                         });
                     }),
@@ -412,12 +415,12 @@ impl Render for ChartSidebar {
                 &theme,
                 crate::localization::text("datatable.chart.sidebar.aggregate_heading"),
             ));
-            for aggregate in ChartAggregate::all() {
+            for (position, aggregate) in ChartAggregate::all().iter().enumerate() {
                 let selected = config.aggregate == *aggregate;
                 let label: SharedString = aggregate.label().into();
                 data_children.push(Self::pick_row(
                     &theme,
-                    SharedString::from(format!("chart-aggregate-{}", aggregate.label())),
+                    SharedString::from(format!("chart-aggregate-{position}")),
                     label,
                     selected,
                     move |s, cx| {
@@ -433,12 +436,12 @@ impl Render for ChartSidebar {
                 &theme,
                 crate::localization::text("datatable.chart.sidebar.order_heading"),
             ));
-            for order in ChartOrder::all() {
+            for (position, order) in ChartOrder::all().iter().enumerate() {
                 let selected = config.order == *order;
                 let label: SharedString = order.label().into();
                 data_children.push(Self::pick_row(
                     &theme,
-                    SharedString::from(format!("chart-order-{}", order.label())),
+                    SharedString::from(format!("chart-order-{position}")),
                     label,
                     selected,
                     move |s, cx| {
@@ -503,18 +506,11 @@ impl Render for ChartSidebar {
             );
 
         // -- Export section -----------------------------------------------
-        let state_copy = self.state.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        let state_save_svg = self.state.clone();
         let export = div().flex().flex_col().gap(px(4.0)).child(Self::action_row(
             &theme,
             "chart-copy-svg",
             crate::localization::text("datatable.chart.sidebar.copy_svg"),
-            move |_s, cx| {
-                if let Some(svg) = state_copy.read(cx).svg() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(svg));
-                }
-            },
+            copy_svg,
             &self.state,
         ));
         #[cfg(not(target_arch = "wasm32"))]
@@ -522,20 +518,7 @@ impl Render for ChartSidebar {
             &theme,
             "chart-save-svg",
             crate::localization::text("datatable.chart.sidebar.save_svg"),
-            move |_s, cx| {
-                if let Some(svg) = state_save_svg.read(cx).svg() {
-                    let rx = cx.prompt_for_new_path(std::path::Path::new("."), Some("chart.svg"));
-                    cx.spawn(async move |_this, _cx| {
-                        if let Ok(Ok(Some(path))) = rx.await {
-                            // Persisting to disk can fail (permissions, a
-                            // mid-write cancel); the clipboard export above
-                            // remains the always-available fallback.
-                            let _ = std::fs::write(&path, svg.as_bytes());
-                        }
-                    })
-                    .detach();
-                }
-            },
+            save_svg,
             &self.state,
         ));
         #[cfg(target_arch = "wasm32")]
@@ -633,6 +616,40 @@ impl Render for ChartSidebar {
             )
             .child(sections)
     }
+}
+
+/// The "Copy SVG" action: the chart as an SVG document on the clipboard.
+///
+/// Action rows run inside `state.update`, so this works on the `state` it
+/// is handed: reading the entity again here would panic (GPUI leases an
+/// entity out of its map for the length of an update).
+pub(crate) fn copy_svg(state: &mut ChartState, cx: &mut Context<ChartState>) {
+    if let Some(svg) = state.svg() {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(svg));
+    }
+}
+
+/// The "Save SVG…" action: prompt for a path, then write the document off
+/// the UI thread. Like [`copy_svg`], it only touches the `state` it is
+/// handed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_svg(state: &mut ChartState, cx: &mut Context<ChartState>) {
+    let Some(svg) = state.svg() else {
+        return;
+    };
+    let rx = cx.prompt_for_new_path(std::path::Path::new("."), Some("chart.svg"));
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |_this, _cx| {
+        if let Ok(Ok(Some(path))) = rx.await {
+            // Write off the UI thread. Persisting can fail (permissions, a
+            // full disk); the clipboard export remains the always-available
+            // fallback.
+            let _ = executor
+                .spawn(async move { std::fs::write(&path, svg.as_bytes()) })
+                .await;
+        }
+    })
+    .detach();
 }
 
 /// A little floppy-disk glyph drawn with divs (no icon font dependency) —

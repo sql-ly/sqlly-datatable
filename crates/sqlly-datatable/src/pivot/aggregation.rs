@@ -70,17 +70,83 @@ impl AggregationFn {
     }
 }
 
+/// Running numeric total shared by `Sum` and `Avg`: exact `i64` while
+/// every value is an integer and the sum fits, promoted to `f64` on the
+/// first decimal or on overflow. The pivot engine's per-intersection slots
+/// reuse it so both paths round identically.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NumericSum {
+    int_sum: i64,
+    float_sum: f64,
+    /// Set once an ingested value was `Decimal`, or the integer sum
+    /// overflowed and had to be promoted.
+    promoted: bool,
+}
+
+impl NumericSum {
+    /// Add one cell. Returns `false` (and adds nothing) for cells that do
+    /// not participate in numeric sums (text, dates, booleans, nulls).
+    #[inline]
+    pub(crate) fn add(&mut self, value: &CellValue) -> bool {
+        match value {
+            CellValue::Integer(v) => {
+                if self.promoted {
+                    self.float_sum += *v as f64;
+                } else {
+                    match self.int_sum.checked_add(*v) {
+                        Some(next) => self.int_sum = next,
+                        None => {
+                            self.promote();
+                            self.float_sum += *v as f64;
+                        }
+                    }
+                }
+                true
+            }
+            CellValue::Decimal(_) | CellValue::ExactDecimal(_) => {
+                if !self.promoted {
+                    self.promote();
+                }
+                self.float_sum += value.as_f64().unwrap_or_default();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn promote(&mut self) {
+        self.float_sum += self.int_sum as f64;
+        self.int_sum = 0;
+        self.promoted = true;
+    }
+
+    /// The sum as a cell: `Integer` while exact, `Decimal` once promoted.
+    pub(crate) fn sum(&self) -> CellValue {
+        if self.promoted {
+            CellValue::Decimal(self.float_sum)
+        } else {
+            CellValue::Integer(self.int_sum)
+        }
+    }
+
+    /// The mean over `count` values (always `Decimal`).
+    pub(crate) fn mean(&self, count: u64) -> CellValue {
+        let total = if self.promoted {
+            self.float_sum
+        } else {
+            self.int_sum as f64
+        };
+        CellValue::Decimal(total / count as f64)
+    }
+}
+
 /// Streaming accumulator for one pivot intersection. Feed cells with
 /// [`Accumulator::ingest`], read the result with [`Accumulator::finish`].
 #[derive(Clone, Debug)]
 pub struct Accumulator {
     func: AggregationFn,
     count: u64,
-    int_sum: i64,
-    float_sum: f64,
-    /// Set once an ingested value was `Decimal`, or the integer sum
-    /// overflowed and had to be promoted.
-    promoted: bool,
+    sum: NumericSum,
     extreme: Option<CellValue>,
     /// First non-null value seen, for [`AggregationFn::First`].
     first: Option<CellValue>,
@@ -93,9 +159,7 @@ impl Accumulator {
         Self {
             func,
             count: 0,
-            int_sum: 0,
-            float_sum: 0.0,
-            promoted: false,
+            sum: NumericSum::default(),
             extreme: None,
             first: None,
         }
@@ -109,64 +173,30 @@ impl Accumulator {
         if matches!(value, CellValue::None) {
             return;
         }
-        self.count += 1;
         match self.func {
-            AggregationFn::Count => {}
-            AggregationFn::Sum | AggregationFn::Avg => match value {
-                CellValue::Integer(v) => {
-                    if self.promoted {
-                        self.float_sum += *v as f64;
-                    } else {
-                        match self.int_sum.checked_add(*v) {
-                            Some(next) => self.int_sum = next,
-                            None => {
-                                self.promote();
-                                self.float_sum += *v as f64;
-                            }
-                        }
-                    }
+            AggregationFn::Count => self.count += 1,
+            // Text/Date/Boolean cells do not participate in numeric sums, so
+            // an Avg over a purely non-numeric group finishes as None below.
+            AggregationFn::Sum | AggregationFn::Avg => {
+                if self.sum.add(value) {
+                    self.count += 1;
                 }
-                CellValue::Decimal(_) | CellValue::ExactDecimal(_) => {
-                    if !self.promoted {
-                        self.promote();
-                    }
-                    self.float_sum += value.as_f64().unwrap_or_default();
-                }
-                // Text/Date/Boolean cells do not participate in numeric sums;
-                // they still count toward the row having values so an
-                // Avg over a purely non-numeric group finishes as None below.
-                _ => self.count -= 1,
-            },
+            }
             AggregationFn::Min => {
-                let replace = match &self.extreme {
-                    Some(current) => compare_cells(value, current) == Ordering::Less,
-                    None => true,
-                };
-                if replace {
-                    self.extreme = Some(value.clone());
-                }
+                self.count += 1;
+                replace_extreme(&mut self.extreme, value, Ordering::Less);
             }
             AggregationFn::Max => {
-                let replace = match &self.extreme {
-                    Some(current) => compare_cells(value, current) == Ordering::Greater,
-                    None => true,
-                };
-                if replace {
-                    self.extreme = Some(value.clone());
-                }
+                self.count += 1;
+                replace_extreme(&mut self.extreme, value, Ordering::Greater);
             }
             AggregationFn::First => {
+                self.count += 1;
                 if self.first.is_none() {
                     self.first = Some(value.clone());
                 }
             }
         }
-    }
-
-    fn promote(&mut self) {
-        self.float_sum += self.int_sum as f64;
-        self.int_sum = 0;
-        self.promoted = true;
     }
 
     /// Final aggregated cell. Empty input finishes as [`CellValue::None`]
@@ -178,26 +208,27 @@ impl Accumulator {
         }
         match self.func {
             AggregationFn::Count => CellValue::Integer(self.count as i64),
-            AggregationFn::Sum => {
-                if self.promoted {
-                    CellValue::Decimal(self.float_sum)
-                } else {
-                    CellValue::Integer(self.int_sum)
-                }
-            }
-            AggregationFn::Avg => {
-                let total = if self.promoted {
-                    self.float_sum
-                } else {
-                    self.int_sum as f64
-                };
-                CellValue::Decimal(total / self.count as f64)
-            }
+            AggregationFn::Sum => self.sum.sum(),
+            AggregationFn::Avg => self.sum.mean(self.count),
             AggregationFn::Min | AggregationFn::Max => {
                 self.extreme.clone().unwrap_or(CellValue::None)
             }
             AggregationFn::First => self.first.clone().unwrap_or(CellValue::None),
         }
+    }
+}
+
+/// Keep the running `Min` (`wins == Less`) or `Max` (`wins == Greater`):
+/// replace `current` when `value` beats it under [`compare_cells`]. Ties
+/// keep the earlier value.
+#[inline]
+pub(crate) fn replace_extreme(current: &mut Option<CellValue>, value: &CellValue, wins: Ordering) {
+    let replace = match current {
+        Some(existing) => compare_cells(value, existing) == wins,
+        None => true,
+    };
+    if replace {
+        *current = Some(value.clone());
     }
 }
 

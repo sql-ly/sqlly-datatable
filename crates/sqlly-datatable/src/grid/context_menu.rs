@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::data::{CellValue, ColumnKind};
+use crate::fxhash::FxHashMap;
 use crate::grid::menu::MenuAction;
 use crate::grid::state::GridState;
 
@@ -139,12 +140,33 @@ impl SelectedRowContext {
     }
 }
 
+/// Row data a [`ContextMenuRequest`] can reach.
+#[derive(Clone)]
+pub(crate) enum RequestRows {
+    /// Every source row, indexed by source row (a shared snapshot).
+    All(Arc<Vec<Vec<CellValue>>>),
+    /// Only the rows the request can reach (its selection and clicked row),
+    /// keyed by source row. Used for ordinary selections so opening a menu
+    /// never copies the whole data set.
+    Subset(Arc<FxHashMap<usize, Vec<CellValue>>>),
+}
+
+impl RequestRows {
+    fn get(&self, source_row: usize) -> Option<&Vec<CellValue>> {
+        match self {
+            Self::All(rows) => rows.get(source_row),
+            Self::Subset(rows) => rows.get(&source_row),
+        }
+    }
+}
+
 /// Lazy snapshot of the right-click context, captured at menu-open time.
 ///
-/// Construction is O(1): the request holds shared ([`Arc`]) handles to the
-/// grid's row data, display order, and column metadata plus the normalized
-/// selection bounds. **No per-cell or per-row data is cloned when the menu
-/// opens**, so right-clicking a huge selection is instant.
+/// Construction is cheap: the request holds shared ([`Arc`]) handles to the
+/// grid's display order and column metadata, the normalized selection
+/// bounds, and either just the rows its selection reaches (an ordinary
+/// selection) or a shared snapshot of every row (whole-column or very large
+/// selections, built once and reused until the data changes).
 ///
 /// The owned per-cell / per-row snapshots are materialized on demand:
 /// - [`clicked_cell`](Self::clicked_cell) / [`clicked_row`](Self::clicked_row)
@@ -174,7 +196,7 @@ impl SelectedRowContext {
 pub struct ContextMenuRequest {
     pub target: ContextMenuTarget,
     pub selection: Option<ContextMenuSelection>,
-    rows: Arc<Vec<Vec<CellValue>>>,
+    rows: RequestRows,
     display_indices: Arc<Vec<usize>>,
     columns: Arc<[ColumnContext]>,
     column_oriented: bool,
@@ -198,7 +220,7 @@ impl ContextMenuRequest {
     pub(crate) fn new(
         target: ContextMenuTarget,
         selection: Option<ContextMenuSelection>,
-        rows: Arc<Vec<Vec<CellValue>>>,
+        rows: RequestRows,
         display_indices: Arc<Vec<usize>>,
         columns: Arc<[ColumnContext]>,
         column_oriented: bool,
@@ -370,7 +392,7 @@ impl ContextMenuRequest {
         Self {
             target,
             selection,
-            rows: Arc::new(rows),
+            rows: RequestRows::All(Arc::new(rows)),
             display_indices: Arc::new(display_indices),
             columns: columns.into(),
             column_oriented: false,
@@ -698,7 +720,7 @@ mod tests {
                 column_index: 0,
             },
             Some(sel(0, 0, 1, 1)),
-            rows,
+            RequestRows::All(rows),
             display,
             cols(),
             false,
@@ -713,7 +735,7 @@ mod tests {
         let request = ContextMenuRequest::new(
             ContextMenuTarget::ColumnHeader { column_index: 0 },
             None,
-            Arc::new(vec![]),
+            RequestRows::All(Arc::new(vec![])),
             Arc::new(vec![]),
             cols(),
             true,
@@ -735,7 +757,7 @@ mod tests {
                 source_row_index: 2,
             },
             Some(sel(0, 0, 1, 1)),
-            rows,
+            RequestRows::All(rows),
             display,
             cols(),
             false,
@@ -753,7 +775,7 @@ mod tests {
         let request = ContextMenuRequest::new(
             ContextMenuTarget::ColumnHeader { column_index: 0 },
             None,
-            Arc::new(vec![]),
+            RequestRows::All(Arc::new(vec![])),
             Arc::new(vec![]),
             cols(),
             true,
@@ -775,7 +797,7 @@ mod tests {
                 column_index: 0,
             },
             Some(sel(0, 0, 1, 1)),
-            rows,
+            RequestRows::All(rows),
             display,
             cols(),
             false,
@@ -796,7 +818,7 @@ mod tests {
         let request = ContextMenuRequest::new(
             ContextMenuTarget::ColumnHeader { column_index: 0 },
             Some(sel(0, 0, 1, 0)),
-            rows,
+            RequestRows::All(rows),
             display,
             cols(),
             true,

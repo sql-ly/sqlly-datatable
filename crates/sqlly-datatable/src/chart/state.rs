@@ -1,14 +1,18 @@
 //! `ChartState` — runtime state for the chart tab: the extracted
-//! [`ChartData`], the user's config, legend visibility, the last painted
-//! snapshot (for hit testing), and the click-to-navigate request queue.
+//! [`ChartData`], the user's config, legend visibility, the cached paint
+//! snapshot (drawn every frame and hit tested by clicks), and the
+//! click-to-navigate request queue.
 //!
 //! The state holds an `Arc` snapshot of the source rows shared with the flat
 //! grid, exactly like [`crate::pivot::PivotState`]. The source is never
-//! mutated; every interaction re-runs the pure extraction in
-//! [`super::model`].
+//! mutated; a config change that alters the extracted data re-runs the pure
+//! extraction in [`super::stream`] — synchronously for small sources, on
+//! the background executor for large ones and for row sources.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::{App, Bounds, FocusHandle, Pixels};
@@ -16,36 +20,71 @@ use gpui::{App, Bounds, FocusHandle, Pixels};
 use crate::data::{CellValue, Column};
 use crate::grid::theme::GridTheme;
 
-use super::config::{
-    ChartConfig, ChartError, ChartKind, MAX_SOURCE_ROWS, SVG_EXPORT_HEIGHT, SVG_EXPORT_WIDTH,
+use super::config::{ChartConfig, ChartError, ChartKind, SVG_EXPORT_HEIGHT, SVG_EXPORT_WIDTH};
+use super::model::{
+    classify_rows, ChartData, ChartSeries, ColumnRole, LabelFormat, RoleClassifier,
 };
-use super::model::{ChartData, ChartSeries};
 use super::paint::{series_color, ChartPaint, PaintSeries};
-use super::stream::{extract, extract_rows, Extraction, HistogramData, HistogramError};
+use super::stream::{
+    extract, extract_rows_with_roles, same_extraction, Extraction, HistogramData, HistogramError,
+};
 use super::svg::chart_svg;
 use crate::source::{
-    progress_percent, scan_with_progress, RowSource, RowSourceDrill, RowSourceError, ScanControl,
+    progress_percent, scan_with_progress, RowSource, RowSourceDrill, RowSourceError,
+    RowSourceReady, ScanControl,
 };
 
-/// A background chart extraction over a [`RowSource`]: queued by
-/// [`ChartState::recompute`], started by the canvas, and applied by
-/// [`ChartState::apply_scan`] if nothing newer replaced it.
+/// In-memory sources with more rows than this extract on the background
+/// executor, like a row source, so a reconfigure never stalls the UI
+/// thread; smaller ones extract synchronously, so their result is readable
+/// as soon as `set_config`/`set_source` returns.
+pub(crate) const BACKGROUND_EXTRACTION_ROWS: usize = 50_000;
+
+/// A background chart extraction over a [`RowSource`] (or large in-memory
+/// rows): queued by [`ChartState::recompute`], started by the canvas, and
+/// applied by [`ChartState::apply_scan`] if nothing newer replaced it.
 pub(crate) struct ChartScanJob {
     generation: u64,
     pub(crate) control: Arc<ScanControl>,
     source: Arc<dyn RowSource>,
     columns: Vec<Column>,
     config: ChartConfig,
-    /// The first rows, which decide the column roles; read by this job when
-    /// no earlier job has.
-    sample: Option<Arc<Vec<Vec<CellValue>>>>,
+    /// The column roles, when an earlier read decided them; otherwise this
+    /// job classifies the first rows itself.
+    roles: Option<Arc<[ColumnRole]>>,
+    /// Keep the rows behind each mark (in-memory rows, whose positions the
+    /// grid can select).
+    track_rows: bool,
 }
 
 /// What a finished background extraction produced.
 pub(crate) struct ChartScanOutput {
     generation: u64,
-    sample: Arc<Vec<Vec<CellValue>>>,
+    /// The column roles, when this job decided them.
+    roles: Option<Arc<[ColumnRole]>>,
     outcome: Result<Extraction, RowSourceError>,
+}
+
+/// A row source that stops a scan once `stop` is raised, so an extraction
+/// that needs no more rows ends its read early.
+struct StopAware {
+    inner: Arc<dyn RowSource>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RowSource for StopAware {
+    fn row_count(&self) -> usize {
+        self.inner.row_count()
+    }
+
+    fn scan(&self, visit: &mut dyn FnMut(&[CellValue]) -> bool) -> Result<(), RowSourceError> {
+        self.inner
+            .scan(&mut |row| !self.stop.load(Ordering::Relaxed) && visit(row))
+    }
+
+    fn ready(&self) -> Option<RowSourceReady> {
+        self.inner.ready()
+    }
 }
 
 impl ChartScanJob {
@@ -57,7 +96,7 @@ impl ChartScanJob {
                 self.control.finish();
                 return Some(ChartScanOutput {
                     generation: self.generation,
-                    sample: self.sample.clone().unwrap_or_default(),
+                    roles: None,
                     outcome: Err(error),
                 });
             }
@@ -65,8 +104,9 @@ impl ChartScanJob {
         self.run()
     }
 
-    /// Read the sample (first job only), then extract over every row.
-    /// `None` when cancelled. Blocking; runs on the background executor.
+    /// Classify the first rows (first job only), then extract over every
+    /// row. `None` when cancelled. Blocking; runs on the background
+    /// executor.
     pub(crate) fn run(self) -> Option<ChartScanOutput> {
         struct FinishOnDrop(Arc<ScanControl>);
         impl Drop for FinishOnDrop {
@@ -75,34 +115,43 @@ impl ChartScanJob {
             }
         }
         let _finish = FinishOnDrop(Arc::clone(&self.control));
-        let sample = match self.sample {
-            Some(sample) => sample,
-            None => match read_sample(&*self.source) {
-                Ok(sample) => Arc::new(sample),
+        let read_roles = self.roles.is_none();
+        let roles = match self.roles {
+            Some(roles) => roles,
+            None => match classify_source(&*self.source, self.columns.len()) {
+                Ok(roles) => roles,
                 Err(error) => {
                     return Some(ChartScanOutput {
                         generation: self.generation,
-                        sample: Arc::new(Vec::new()),
+                        roles: None,
                         outcome: Err(error),
                     })
                 }
             },
         };
-        let source = &*self.source;
-        let control = &*self.control;
-        let mut scan = |pass: usize, passes: usize, visit: &mut dyn FnMut(usize, &[CellValue])| {
-            let mut index = 0usize;
-            scan_with_progress(source, control, pass, passes, &mut |row| {
-                visit(index, row);
-                index += 1;
-            })
+        let stop = Arc::new(AtomicBool::new(false));
+        let source = StopAware {
+            inner: Arc::clone(&self.source),
+            stop: Arc::clone(&stop),
         };
+        let control = &*self.control;
+        let mut scan =
+            |pass: usize, passes: usize, visit: &mut dyn FnMut(usize, &[CellValue]) -> bool| {
+                stop.store(false, Ordering::Relaxed);
+                let mut index = 0usize;
+                scan_with_progress(&source, control, pass, passes, &mut |row| {
+                    if !visit(index, row) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    index += 1;
+                })
+            };
         let outcome = match extract(
             &self.columns,
-            &sample,
+            &roles,
             source.row_count(),
             &self.config,
-            false,
+            self.track_rows,
             &mut scan,
         ) {
             Ok(Some(extraction)) => Ok(extraction),
@@ -111,20 +160,22 @@ impl ChartScanJob {
         };
         Some(ChartScanOutput {
             generation: self.generation,
-            sample,
+            roles: read_roles.then_some(roles),
             outcome,
         })
     }
 }
 
-/// The first [`MAX_SOURCE_ROWS`] rows of `source`.
-fn read_sample(source: &dyn RowSource) -> Result<Vec<Vec<CellValue>>, RowSourceError> {
-    let mut sample = Vec::with_capacity(source.row_count().min(MAX_SOURCE_ROWS));
-    source.scan(&mut |row| {
-        sample.push(row.to_vec());
-        sample.len() < MAX_SOURCE_ROWS
-    })?;
-    Ok(sample)
+/// The column roles of `source`, from its first
+/// [`super::config::MAX_SOURCE_ROWS`] rows
+/// (counted as they stream by; nothing is kept).
+fn classify_source(
+    source: &dyn RowSource,
+    columns: usize,
+) -> Result<Arc<[ColumnRole]>, RowSourceError> {
+    let mut classifier = RoleClassifier::new(columns);
+    source.scan(&mut |row| classifier.add(row))?;
+    Ok(classifier.finish().into())
 }
 
 /// The background extraction currently queued or running.
@@ -133,6 +184,15 @@ struct ChartScan {
     total: usize,
     /// Taken by the canvas when it starts the job.
     job: Option<ChartScanJob>,
+}
+
+/// The paint snapshot built for one state of the chart, reused by every
+/// frame (and click) until something it depends on changes.
+struct PaintCache {
+    /// [`ChartState::paint_epoch`] when built.
+    epoch: u64,
+    kind: ChartKind,
+    paint: Arc<ChartPaint>,
 }
 
 /// Callback invoked when the user clicks the sidebar's save-configuration
@@ -147,6 +207,10 @@ pub struct ChartState {
     /// recompute — use [`Self::set_config`] (or the `set_*` helpers) so the
     /// extracted data stays in sync.
     pub config: ChartConfig,
+    /// The config the current (or in-flight) extraction was made for.
+    /// [`Self::set_config`] skips extraction for configs that would extract
+    /// the same data.
+    extracted_config: ChartConfig,
     /// Latest extraction outcome. `Err` carries the honest empty-state
     /// message rendered instead of a plot.
     pub(crate) outcome: Result<ChartData, ChartError>,
@@ -156,12 +220,15 @@ pub struct ChartState {
     /// The complete result when the grid holds only a window of it; every
     /// recompute then extracts from it on the background executor.
     row_source: Option<Arc<dyn RowSource>>,
-    /// The first rows of `row_source`, which decide the column roles (and
-    /// the sidebar's numeric columns). Read once per source.
-    source_sample: Arc<Vec<Vec<CellValue>>>,
-    /// The background extraction queued or running over `row_source`.
+    /// What each source column can contribute (numeric, label, other),
+    /// decided once per source from its first
+    /// [`super::config::MAX_SOURCE_ROWS`] rows.
+    /// `None` until a row source's first read decides it.
+    roles: Option<Arc<[ColumnRole]>>,
+    /// The background extraction queued or running.
     scan: Option<ChartScan>,
-    /// Bumped per queued scan; a finished scan applies only if it matches.
+    /// Bumped per queued or cancelled scan; a finished scan applies only if
+    /// it matches.
     scan_generation: u64,
     /// The last background extraction could not read the rows.
     scan_failed: bool,
@@ -170,6 +237,11 @@ pub struct ChartState {
     histogram: Option<Result<HistogramData, HistogramError>>,
     /// Source column labelling the categories in the current extraction.
     label_index: Option<usize>,
+    /// Bumped whenever what the chart paints changes (data, legend
+    /// visibility); keys [`Self::paint_cache`].
+    paint_epoch: u64,
+    /// The paint snapshot for the current epoch, kind, theme, and font size.
+    paint_cache: RefCell<Option<PaintCache>>,
     /// The host handles drill-through over the row source; set by the host
     /// grid.
     pub(crate) source_drill_enabled: bool,
@@ -201,10 +273,7 @@ pub struct ChartState {
     /// `SqllyDataTable::render`, which selects/reveals those rows on the
     /// Grid tab.
     pub(crate) pending_navigate: Option<Vec<usize>>,
-    /// The paint snapshot from the most recent layout pass — the hit-testing
-    /// surface for click-to-navigate.
-    pub(crate) last_paint: Option<ChartPaint>,
-    /// Painted canvas bounds, updated each layout pass.
+    /// Painted canvas bounds, updated by the canvas when they change.
     pub(crate) bounds: Bounds<Pixels>,
     /// Theme shared with the host grid.
     pub theme: GridTheme,
@@ -241,16 +310,19 @@ impl ChartState {
         focus_handle: FocusHandle,
     ) -> Self {
         let mut state = Self {
+            extracted_config: config.clone(),
             config,
             outcome: Err(ChartError::NoRows),
             source_rows,
             row_source: None,
-            source_sample: Arc::new(Vec::new()),
+            roles: None,
             scan: None,
             scan_generation: 0,
             scan_failed: false,
             histogram: None,
             label_index: None,
+            paint_epoch: 0,
+            paint_cache: RefCell::new(None),
             source_drill_enabled: false,
             drill_to_host: false,
             show_legend: true,
@@ -260,7 +332,6 @@ impl ChartState {
             hidden: HashSet::new(),
             save_config_handler: None,
             pending_navigate: None,
-            last_paint: None,
             bounds: Bounds::default(),
             theme,
             animations,
@@ -268,16 +339,42 @@ impl ChartState {
             focus_handle,
             sidebar_width: super::widget::DEFAULT_CHART_SIDEBAR_WIDTH,
         };
+        state.classify_in_memory_rows();
         state.recompute();
         state
     }
 
     /// Replace the source snapshot (e.g. after the flat grid appended rows)
     /// and recompute. O(1) extra memory when `rows` shares the grid's Arc.
+    /// In-memory rows are extracted inline, so [`Self::data`] is current on
+    /// return.
     pub fn set_source(&mut self, columns: Vec<Column>, rows: Arc<Vec<Vec<CellValue>>>) {
+        self.set_source_with(columns, rows, false);
+    }
+
+    /// [`Self::set_source`] for the on-screen chart: a large in-memory source
+    /// is extracted on the background executor (see
+    /// [`BACKGROUND_EXTRACTION_ROWS`]) so the UI never stalls.
+    pub(crate) fn set_source_in_background(
+        &mut self,
+        columns: Vec<Column>,
+        rows: Arc<Vec<Vec<CellValue>>>,
+    ) {
+        self.set_source_with(columns, rows, true);
+    }
+
+    fn set_source_with(
+        &mut self,
+        columns: Vec<Column>,
+        rows: Arc<Vec<Vec<CellValue>>>,
+        background: bool,
+    ) {
         self.source_columns = columns;
         self.source_rows = rows;
-        self.recompute();
+        if self.row_source.is_none() {
+            self.classify_in_memory_rows();
+        }
+        self.recompute_with(background);
     }
 
     /// Whether `rows` is a different snapshot than the current source.
@@ -293,8 +390,19 @@ impl ChartState {
     pub fn set_row_source(&mut self, columns: Vec<Column>, source: Option<Arc<dyn RowSource>>) {
         self.source_columns = columns;
         self.row_source = source;
-        self.source_sample = Arc::new(Vec::new());
+        if self.row_source.is_some() {
+            // Decided by the first read of the new source.
+            self.roles = None;
+        } else {
+            self.classify_in_memory_rows();
+        }
         self.recompute();
+    }
+
+    /// Decide the column roles from the in-memory rows. Runs once per
+    /// source, not per render or per config change.
+    fn classify_in_memory_rows(&mut self) {
+        self.roles = Some(classify_rows(self.source_columns.len(), &self.source_rows).into());
     }
 
     /// Whether this chart reads a [`RowSource`] rather than in-memory rows.
@@ -341,21 +449,19 @@ impl ChartState {
     }
 
     /// Install a finished background extraction, unless a newer one
-    /// replaced it.
+    /// replaced it (or it was cancelled).
     pub(crate) fn apply_scan(&mut self, output: ChartScanOutput) {
-        if output.generation != self.scan_generation {
+        if output.generation != self.scan_generation || self.scan.is_none() {
             return;
         }
         self.scan = None;
-        if !output.sample.is_empty() {
-            self.source_sample = output.sample;
+        if let Some(roles) = output.roles {
+            self.roles = Some(roles);
         }
         match output.outcome {
             Ok(extraction) => {
                 self.scan_failed = false;
-                self.outcome = extraction.data;
-                self.histogram = extraction.histogram;
-                self.label_index = extraction.label_index;
+                self.install(extraction);
             }
             Err(_) => {
                 self.scan_failed = true;
@@ -363,42 +469,70 @@ impl ChartState {
                 self.histogram = None;
             }
         }
-        self.last_paint = None;
+        self.paint_epoch += 1;
     }
 
-    /// The rows that decide which columns are numeric or labels: the first
-    /// [`MAX_SOURCE_ROWS`] rows of whichever source the chart reads.
-    pub(crate) fn classification_rows(&self) -> &[Vec<CellValue>] {
-        let rows: &[Vec<CellValue>] = if self.row_source.is_some() {
-            &self.source_sample
-        } else {
-            &self.source_rows
-        };
-        &rows[..rows.len().min(MAX_SOURCE_ROWS)]
-    }
-
-    /// Re-run extraction against the current source + config. Called by
-    /// every mutating entry point; invalidates the cached paint.
-    pub(crate) fn recompute(&mut self) {
-        self.config.clamp_to_columns(self.source_columns.len());
-        self.last_paint = None;
-        self.scan_failed = false;
-        if let Some(source) = self.row_source.clone() {
-            self.queue_scan(source);
-            return;
-        }
-        self.cancel_scan();
-        let extraction = extract_rows(&self.source_columns, &self.source_rows, &self.config);
+    fn install(&mut self, extraction: Extraction) {
         self.outcome = extraction.data;
         self.histogram = extraction.histogram;
         self.label_index = extraction.label_index;
     }
 
+    /// How many rows the chart reads.
+    fn total_rows(&self) -> usize {
+        self.row_source
+            .as_ref()
+            .map_or(self.source_rows.len(), |source| source.row_count())
+    }
+
+    /// Re-run extraction against the current source + config. Called when
+    /// the source changes and by config changes that alter the extracted
+    /// data; invalidates the cached paint.
+    pub(crate) fn recompute(&mut self) {
+        self.recompute_with(false);
+    }
+
+    /// [`Self::recompute`]; with `background`, an in-memory source over
+    /// [`BACKGROUND_EXTRACTION_ROWS`] rows is extracted on the background
+    /// executor (the job starts when the chart canvas next renders) instead
+    /// of inline.
+    fn recompute_with(&mut self, background: bool) {
+        self.config.clamp_to_columns(self.source_columns.len());
+        self.extracted_config = self.config.clone();
+        self.paint_epoch += 1;
+        self.scan_failed = false;
+        if let Some(source) = self.row_source.clone() {
+            self.queue_scan(source, false);
+            return;
+        }
+        if background && self.source_rows.len() > BACKGROUND_EXTRACTION_ROWS {
+            // The previous chart stays up (with a progress label) until the
+            // extraction lands.
+            let source: Arc<dyn RowSource> = self.source_rows.clone();
+            self.queue_scan(source, true);
+            return;
+        }
+        self.cancel_scan();
+        let roles = match &self.roles {
+            Some(roles) => Arc::clone(roles),
+            None => {
+                self.classify_in_memory_rows();
+                self.roles.clone().unwrap_or_default()
+            }
+        };
+        let extraction = extract_rows_with_roles(
+            &self.source_columns,
+            &roles,
+            &self.source_rows,
+            &self.config,
+        );
+        self.install(extraction);
+    }
+
     /// Queue a background extraction over `source` for the current config,
     /// cancelling any earlier one. The current chart stays until it lands.
-    fn queue_scan(&mut self, source: Arc<dyn RowSource>) {
+    fn queue_scan(&mut self, source: Arc<dyn RowSource>, track_rows: bool) {
         self.cancel_scan();
-        self.scan_generation += 1;
         let control = ScanControl::new();
         let total = source.row_count();
         let job = ChartScanJob {
@@ -407,7 +541,8 @@ impl ChartState {
             source,
             columns: self.source_columns.clone(),
             config: self.config.clone(),
-            sample: (!self.source_sample.is_empty()).then(|| Arc::clone(&self.source_sample)),
+            roles: self.roles.clone(),
+            track_rows,
         };
         self.scan = Some(ChartScan {
             control,
@@ -416,24 +551,55 @@ impl ChartState {
         });
     }
 
-    /// Stop the queued or running background extraction, if any.
+    /// Stop the queued or running background extraction, if any. Its result
+    /// can no longer apply, even if it already finished.
     fn cancel_scan(&mut self) {
+        self.scan_generation += 1;
         if let Some(scan) = self.scan.take() {
             scan.control.cancel();
         }
     }
 
-    /// Replace the whole config and recompute.
+    /// Replace the whole config. Equal configs are a no-op, and a change
+    /// that leaves the extracted data as it is (click-to-navigate, or bar ↔
+    /// line ↔ area ↔ pie ↔ donut over the same categories) only repaints;
+    /// anything else recomputes.
     pub fn set_config(&mut self, config: ChartConfig) {
-        self.config = config;
-        self.recompute();
+        self.set_config_with(config, false);
     }
 
-    /// Switch the chart kind and recompute.
+    /// [`Self::set_config`] from the chart's own controls: a large
+    /// in-memory source re-extracts on the background executor.
+    pub(crate) fn set_config_in_background(&mut self, config: ChartConfig) {
+        self.set_config_with(config, true);
+    }
+
+    fn set_config_with(&mut self, mut config: ChartConfig, background: bool) {
+        config.clamp_to_columns(self.source_columns.len());
+        let same_data = same_extraction(&self.extracted_config, &config, self.total_rows());
+        self.config = config;
+        if !same_data {
+            self.recompute_with(background);
+        }
+    }
+
+    /// Switch the chart kind (recomputing only when the kind changes the
+    /// extracted data).
     pub fn set_kind(&mut self, kind: ChartKind) {
+        self.set_kind_with(kind, false);
+    }
+
+    /// [`Self::set_kind`] from the sidebar (see
+    /// [`Self::set_config_in_background`]).
+    pub(crate) fn set_kind_in_background(&mut self, kind: ChartKind) {
+        self.set_kind_with(kind, true);
+    }
+
+    fn set_kind_with(&mut self, kind: ChartKind, background: bool) {
         if self.config.kind != kind {
-            self.config.kind = kind;
-            self.recompute();
+            let mut config = self.config.clone();
+            config.kind = kind;
+            self.set_config_with(config, background);
         }
     }
 
@@ -450,6 +616,7 @@ impl ChartState {
         } else if visible > 1 {
             self.hidden.insert(label.to_string());
         }
+        self.paint_epoch += 1;
     }
 
     /// How many legend entries are currently visible (categories for radial
@@ -480,6 +647,32 @@ impl ChartState {
     /// legend-hidden entries excluded. `Err` carries the message to render
     /// instead of a plot.
     pub fn paint_for(&self) -> Result<ChartPaint, String> {
+        self.paint().map(|paint| (*paint).clone())
+    }
+
+    /// [`Self::paint_for`] shared: built once per change to the data, the
+    /// legend, the kind, the theme, or the font size, then handed to every
+    /// frame and click by reference.
+    pub(crate) fn paint(&self) -> Result<Arc<ChartPaint>, String> {
+        if let Some(cache) = self.paint_cache.borrow().as_ref() {
+            if cache.epoch == self.paint_epoch
+                && cache.kind == self.config.kind
+                && cache.paint.font_size.to_bits() == self.font_size.to_bits()
+                && cache.paint.theme == self.theme
+            {
+                return Ok(Arc::clone(&cache.paint));
+            }
+        }
+        let paint = Arc::new(self.build_paint()?);
+        *self.paint_cache.borrow_mut() = Some(PaintCache {
+            epoch: self.paint_epoch,
+            kind: self.config.kind,
+            paint: Arc::clone(&paint),
+        });
+        Ok(paint)
+    }
+
+    fn build_paint(&self) -> Result<ChartPaint, String> {
         if self.config.kind == ChartKind::Histogram {
             return self.paint_for_histogram();
         }
@@ -508,7 +701,6 @@ impl ChartState {
         Ok(ChartPaint::from_histogram(
             &histogram.name,
             &histogram.bins,
-            histogram.bin_rows.clone(),
             &self.theme,
             self.font_size,
         ))
@@ -523,9 +715,8 @@ impl ChartState {
         let mut categories = Vec::new();
         let mut values = Vec::new();
         let mut slice_colors = Vec::new();
-        let mut category_rows = Vec::new();
-        {
-            let series = &data.series[0];
+        let mut category_index = Vec::new();
+        if let Some(series) = data.series.first() {
             for (index, (category, value)) in data.categories.iter().zip(&series.values).enumerate()
             {
                 if self.hidden.contains(category) {
@@ -534,8 +725,15 @@ impl ChartState {
                 categories.push(category.clone());
                 values.push(*value);
                 slice_colors.push(series_color(&self.theme, index));
-                category_rows.push(data.category_rows[index].clone());
+                category_index.push(index);
             }
+        }
+        // Every positive slice hidden (a legend left over from other data):
+        // there is no pie to draw, so say why instead of painting nothing.
+        if !values.iter().flatten().any(|value| *value > 0.0) {
+            return Err(crate::localization::text(
+                "datatable.chart.error.radial_requires_positive_value",
+            ));
         }
         let series = vec![PaintSeries {
             name: data
@@ -551,7 +749,7 @@ impl ChartState {
             categories,
             series,
             slice_colors,
-            category_rows,
+            category_index,
             &self.theme,
             self.font_size,
         ))
@@ -585,7 +783,7 @@ impl ChartState {
             data.categories.clone(),
             series,
             Vec::new(),
-            data.category_rows.clone(),
+            Vec::new(),
             &self.theme,
             self.font_size,
         ))
@@ -595,13 +793,14 @@ impl ChartState {
     /// or `None` when there is nothing to chart.
     #[must_use]
     pub fn svg(&self) -> Option<String> {
-        self.paint_for()
+        self.paint()
             .ok()
             .map(|paint| chart_svg(&paint, SVG_EXPORT_WIDTH, SVG_EXPORT_HEIGHT))
     }
 
     /// The extracted categories and series behind the chart, when there is
-    /// anything to chart.
+    /// anything to chart. For a histogram these are the bins (range labels)
+    /// and their counts.
     #[must_use]
     pub fn data(&self) -> Option<&ChartData> {
         self.outcome.as_ref().ok()
@@ -619,7 +818,12 @@ impl ChartState {
     pub fn empty_message(&self) -> String {
         match self.outcome {
             Ok(_) => String::new(),
-            Err(ref error) => error.message().to_string(),
+            Err(ref error) => match &self.histogram {
+                Some(Err(histogram)) if self.config.kind == ChartKind::Histogram => {
+                    histogram.message()
+                }
+                _ => error.message(),
+            },
         }
     }
 
@@ -636,21 +840,27 @@ impl ChartState {
     }
 
     /// Whether any truncation flag is set (drives the "Showing …" note).
+    /// A histogram bins every row, so it is never truncated.
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        self.outcome.as_ref().is_ok_and(|d| {
-            d.categories_truncated
-                || d.series_truncated
-                || d.categories_capped
-                || d.downsampled_rows.is_some()
-        })
+        self.config.kind != ChartKind::Histogram
+            && self.outcome.as_ref().is_ok_and(|d| {
+                d.categories_truncated
+                    || d.series_truncated
+                    || d.categories_capped
+                    || d.downsampled_rows.is_some()
+            })
     }
 
     /// The "Showing …" note describing every active cap, or `None` when
     /// nothing was dropped. Rendered above the canvas so a capped chart is
-    /// never mistaken for the whole result set.
+    /// never mistaken for the whole result set. A histogram bins every row
+    /// and has none.
     #[must_use]
     pub fn truncation_note(&self) -> Option<String> {
+        if self.config.kind == ChartKind::Histogram {
+            return None;
+        }
         let data = self.outcome.as_ref().ok()?;
         let mut parts = Vec::new();
         if data.categories_truncated {
@@ -693,6 +903,22 @@ impl ChartState {
         ))
     }
 
+    /// The numeric source columns — the sidebar's Values list — from the
+    /// cached column roles.
+    #[must_use]
+    pub(crate) fn numeric_columns(&self) -> Vec<usize> {
+        let Some(roles) = &self.roles else {
+            return Vec::new();
+        };
+        roles
+            .iter()
+            .take(self.source_columns.len())
+            .enumerate()
+            .filter(|(_, role)| **role == ColumnRole::Numeric)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// The value columns the chart actually plots: the configured list, or —
     /// when it is empty — the auto-selected set (every numeric column, capped
     /// at [`super::config::MAX_SERIES`]), mirroring extraction. The sidebar
@@ -702,11 +928,9 @@ impl ChartState {
         if !self.config.value_columns.is_empty() {
             return self.config.value_columns.clone();
         }
-        let rows = self.classification_rows();
-        (0..self.source_columns.len())
-            .filter(|&index| super::model::is_numeric_column(index, rows))
-            .take(super::config::MAX_SERIES)
-            .collect()
+        let mut numeric = self.numeric_columns();
+        numeric.truncate(super::config::MAX_SERIES);
+        numeric
     }
 
     /// The legend rows for the current kind: `(label, swatch color, hidden)`
@@ -763,15 +987,16 @@ impl ChartState {
     // Click-to-navigate
     // ------------------------------------------------------------------
 
-    /// Resolve a click at canvas-relative `(x, y)` against the last painted
-    /// snapshot and queue the driving source rows for the host widget to
+    /// Resolve a click at canvas-relative `(x, y)` against the painted
+    /// chart and queue the driving source rows for the host widget to
     /// select/reveal on the Grid tab. Returns whether a mark was hit.
-    /// Inert while [`ChartConfig::navigate_on_click`] is off.
+    /// Inert while [`ChartConfig::navigate_on_click`] is off, and before the
+    /// canvas has been laid out.
     pub fn request_navigate_at(&mut self, x: f32, y: f32) -> bool {
         if !self.config.navigate_on_click {
             return false;
         }
-        let Some(paint) = self.last_paint.clone() else {
+        let Ok(paint) = self.paint() else {
             return false;
         };
         let width = f32::from(self.bounds.size.width);
@@ -790,9 +1015,11 @@ impl ChartState {
             self.pending_source_drill = Some(drill);
             return true;
         }
-        let rows = paint
-            .category_rows
-            .get(category)
+        let rows = self
+            .outcome
+            .as_ref()
+            .ok()
+            .and_then(|data| data.category_rows.get(paint.data_category(category)))
             .cloned()
             .unwrap_or_default();
         if rows.is_empty() {
@@ -811,9 +1038,9 @@ impl ChartState {
     }
 
     /// The rows behind mark `category` of `paint` as a test over full rows:
-    /// the label column equals the category (bars, points, slices), or the
-    /// value falls in the bin (histograms). `None` when the categories are
-    /// row numbers, which have no column to test.
+    /// the label column's label equals the category (bars, points, slices),
+    /// or the value falls in the bin (histograms). `None` when the
+    /// categories are row numbers, which have no column to test.
     fn mark_drill(&self, paint: &ChartPaint, category: usize) -> Option<RowSourceDrill> {
         let field_label = |column: usize, value: &str| {
             let name = self
@@ -829,23 +1056,28 @@ impl ChartState {
             let Some(Ok(histogram)) = &self.histogram else {
                 return None;
             };
-            if category >= histogram.bins.counts.len() {
+            let bin = paint.data_category(category);
+            if bin >= histogram.bins.counts.len() {
                 return None;
             }
             let column = histogram.column;
             let bins = histogram.bins.clone();
-            let label = field_label(column, &bins.label(category));
+            let label = field_label(column, &bins.label(bin));
             return Some(RowSourceDrill::new(label, move |row| {
                 row.get(column)
                     .and_then(super::model::numeric_cell)
-                    .is_some_and(|value| bins.bin_for(value) == category)
+                    .is_some_and(|value| bins.bin_for(value) == bin)
             }));
         }
         let column = self.label_index?;
         let wanted = paint.categories.get(category)?.clone();
         let label = field_label(column, &wanted);
+        let format = LabelFormat::for_column(&self.source_columns, column);
         Some(RowSourceDrill::new(label, move |row| {
-            super::model::label_text(row.get(column)) == wanted
+            match row.get(column) {
+                Some(CellValue::Text(text)) => *text == wanted,
+                other => format.text(other) == wanted,
+            }
         }))
     }
 
@@ -944,15 +1176,17 @@ mod tests {
         )
     }
 
-    #[gpui::test]
-    fn navigate_click_gated_by_config(cx: &mut gpui::TestAppContext) {
-        let mut s = state(cx, ChartConfig::default());
-        let paint = s.paint_for().expect("chartable");
+    fn laid_out(s: &mut ChartState) {
         s.bounds = Bounds {
             origin: gpui::point(px0(), px0()),
             size: gpui::size(pxv(400.0), pxv(300.0)),
         };
-        s.last_paint = Some(paint);
+    }
+
+    #[gpui::test]
+    fn navigate_click_gated_by_config(cx: &mut gpui::TestAppContext) {
+        let mut s = state(cx, ChartConfig::default());
+        laid_out(&mut s);
 
         // Disabled by config: clicks resolve nothing.
         s.config.navigate_on_click = false;
@@ -974,12 +1208,7 @@ mod tests {
     #[gpui::test]
     fn navigate_click_outside_plot_misses(cx: &mut gpui::TestAppContext) {
         let mut s = state(cx, ChartConfig::default());
-        let paint = s.paint_for().expect("chartable");
-        s.bounds = Bounds {
-            origin: gpui::point(px0(), px0()),
-            size: gpui::size(pxv(400.0), pxv(300.0)),
-        };
-        s.last_paint = Some(paint);
+        laid_out(&mut s);
         // Far left gutter tick area and far below the plot: no hit.
         assert!(!s.request_navigate_at(2.0, 150.0));
         assert!(!s.request_navigate_at(200.0, 299.0));
@@ -987,9 +1216,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn navigate_without_paint_snapshot_is_inert(cx: &mut gpui::TestAppContext) {
+    fn navigate_before_layout_is_inert(cx: &mut gpui::TestAppContext) {
         let mut s = state(cx, ChartConfig::default());
-        assert!(s.last_paint.is_none());
+        assert_eq!(s.bounds, Bounds::default(), "the canvas never painted");
         assert!(!s.request_navigate_at(200.0, 150.0));
         assert!(s.take_pending_navigate().is_none());
     }
@@ -1004,14 +1233,11 @@ mod tests {
             },
         );
         let paint = s.paint_for().expect("histogram over score");
-        assert_eq!(paint.categories.len(), paint.category_rows.len());
-        let total: usize = paint.category_rows.iter().map(Vec::len).sum();
+        let data = s.data().expect("bins as data");
+        assert_eq!(paint.categories.len(), data.category_rows.len());
+        let total: usize = data.category_rows.iter().map(Vec::len).sum();
         assert_eq!(total, 4, "every source row lands in exactly one bin");
-        s.bounds = Bounds {
-            origin: gpui::point(px0(), px0()),
-            size: gpui::size(pxv(400.0), pxv(300.0)),
-        };
-        s.last_paint = Some(paint);
+        laid_out(&mut s);
         assert!(s.request_navigate_at(200.0, 150.0));
         let rows = s.take_pending_navigate().expect("bin navigate queued");
         assert!(!rows.is_empty() && rows.len() <= 4);
@@ -1027,12 +1253,8 @@ mod tests {
                 ..ChartConfig::default()
             },
         );
-        let paint = s.paint_for().expect("pie over one non-negative series");
-        s.bounds = Bounds {
-            origin: gpui::point(px0(), px0()),
-            size: gpui::size(pxv(400.0), pxv(300.0)),
-        };
-        s.last_paint = Some(paint);
+        assert!(s.paint_for().is_ok(), "pie over one non-negative series");
+        laid_out(&mut s);
         // Values 10/20/30/40: slices at 12, 3, 6 (ish), and 9 o'clock.
         // Clicking just above center hits the first (12 o'clock) slice.
         assert!(s.request_navigate_at(200.0, 120.0));
@@ -1040,8 +1262,7 @@ mod tests {
         assert_eq!(rows, vec![0]);
         // The donut hole is a miss on a donut chart.
         s.config.kind = ChartKind::Donut;
-        let paint = s.paint_for().expect("donut");
-        s.last_paint = Some(paint);
+        assert!(s.paint_for().is_ok(), "donut");
         assert!(!s.request_navigate_at(200.0, 150.0), "hole misses");
     }
 
@@ -1169,5 +1390,209 @@ mod tests {
     }
     fn pxv(v: f32) -> gpui::Pixels {
         gpui::px(v)
+    }
+
+    #[gpui::test]
+    fn equal_and_presentation_only_configs_skip_extraction(cx: &mut gpui::TestAppContext) {
+        let mut s = state(cx, ChartConfig::default());
+        let epoch = s.paint_epoch;
+        s.set_config(ChartConfig::default());
+        assert_eq!(s.paint_epoch, epoch, "an equal config is a no-op");
+        s.set_config(ChartConfig {
+            navigate_on_click: false,
+            ..ChartConfig::default()
+        });
+        assert_eq!(s.paint_epoch, epoch, "click-to-navigate is presentation");
+        assert!(!s.config.navigate_on_click);
+        for kind in [ChartKind::Line, ChartKind::Area, ChartKind::Bar] {
+            s.set_kind(kind);
+            assert_eq!(s.paint_epoch, epoch, "{kind:?} draws the same data");
+            assert_eq!(s.config.kind, kind);
+            assert!(s.paint_for().is_ok());
+        }
+        s.set_config(ChartConfig {
+            value_columns: vec![1],
+            kind: ChartKind::Pie,
+            ..ChartConfig::default()
+        });
+        assert_ne!(s.paint_epoch, epoch, "new value columns re-extract");
+        let epoch = s.paint_epoch;
+        s.set_kind(ChartKind::Donut);
+        assert_eq!(s.paint_epoch, epoch);
+        s.set_kind(ChartKind::Histogram);
+        assert_ne!(s.paint_epoch, epoch, "histograms bin instead");
+    }
+
+    #[gpui::test]
+    fn paint_is_shared_until_what_it_draws_changes(cx: &mut gpui::TestAppContext) {
+        let mut s = state(cx, ChartConfig::default());
+        let first = s.paint().expect("paints");
+        assert!(
+            Arc::ptr_eq(&first, &s.paint().expect("paints")),
+            "frames share it"
+        );
+        s.set_kind(ChartKind::Line);
+        let line = s.paint().expect("paints");
+        assert!(!Arc::ptr_eq(&first, &line), "a new kind repaints");
+        s.theme.bg = gpui::black();
+        let themed = s.paint().expect("paints");
+        assert!(!Arc::ptr_eq(&line, &themed), "a new theme repaints");
+        assert_eq!(themed.background, gpui::black());
+        s.font_size = 20.0;
+        let sized = s.paint().expect("paints");
+        assert!(!Arc::ptr_eq(&themed, &sized));
+        assert!(Arc::ptr_eq(&sized, &s.paint().expect("paints")));
+    }
+
+    #[gpui::test]
+    fn column_roles_are_classified_once_per_source(cx: &mut gpui::TestAppContext) {
+        let mut s = state(cx, ChartConfig::default());
+        let roles = s.roles.clone().expect("classified");
+        s.set_config(ChartConfig {
+            aggregate: crate::chart::config::ChartAggregate::Sum,
+            ..ChartConfig::default()
+        });
+        assert!(
+            Arc::ptr_eq(&roles, s.roles.as_ref().expect("classified")),
+            "a config change reuses the classification"
+        );
+        assert_eq!(s.numeric_columns(), vec![1]);
+        // A new source is classified anew.
+        s.set_source(
+            sample_columns(),
+            Arc::new(vec![vec![CellValue::Integer(1), CellValue::Integer(2)]]),
+        );
+        assert_eq!(s.numeric_columns(), vec![0, 1]);
+    }
+
+    #[gpui::test]
+    fn radial_with_every_slice_hidden_says_so(cx: &mut gpui::TestAppContext) {
+        let mut s = state(
+            cx,
+            ChartConfig {
+                kind: ChartKind::Pie,
+                value_columns: vec![1],
+                ..ChartConfig::default()
+            },
+        );
+        // A legend left over from other data can hide every slice.
+        s.hidden = ["a", "b", "c", "d"]
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        assert_eq!(
+            s.paint_for().err().as_deref(),
+            Some("Pie and donut charts need at least one positive value")
+        );
+        assert!(s.svg().is_none());
+        laid_out(&mut s);
+        assert!(!s.request_navigate_at(200.0, 150.0));
+    }
+
+    #[gpui::test]
+    fn histogram_has_no_truncation_note(cx: &mut gpui::TestAppContext) {
+        let mut s = state(
+            cx,
+            ChartConfig {
+                top_n: 2,
+                ..ChartConfig::default()
+            },
+        );
+        assert!(s.truncation_note().is_some(), "four bars, two drawn");
+        s.set_kind(ChartKind::Histogram);
+        assert_eq!(s.truncation_note(), None, "a histogram bins every row");
+        assert!(!s.is_truncated());
+    }
+
+    fn large_rows(n: usize) -> Arc<Vec<Vec<CellValue>>> {
+        Arc::new(
+            (0..n)
+                .map(|i| {
+                    vec![
+                        CellValue::Text(format!("g{}", i % 7)),
+                        CellValue::Integer((i % 100) as i64),
+                    ]
+                })
+                .collect(),
+        )
+    }
+
+    #[gpui::test]
+    fn large_in_memory_sources_extract_in_the_background(cx: &mut gpui::TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let mut s = ChartState::new(
+            sample_columns(),
+            large_rows(BACKGROUND_EXTRACTION_ROWS + 1),
+            ChartConfig {
+                aggregate: crate::chart::config::ChartAggregate::Sum,
+                ..ChartConfig::default()
+            },
+            crate::grid::theme::GridTheme::default(),
+            false,
+            14.0,
+            focus,
+        );
+        // Construction (and the public setters) extract inline, so a host
+        // that reads `data()` right away always sees the chart.
+        assert!(!s.is_scanning());
+        assert!(s.is_chartable());
+        s.set_source_in_background(sample_columns(), large_rows(BACKGROUND_EXTRACTION_ROWS + 1));
+        assert!(s.is_scanning(), "too many rows to extract on the UI thread");
+        assert!(s.scan_status().is_some());
+        let job = s.take_pending_scan().expect("queued");
+        let output = job.run().expect("not cancelled");
+        s.apply_scan(output);
+        assert!(!s.is_scanning());
+        let data = s.data().expect("extracted");
+        assert_eq!(data.categories.len(), 7);
+        let rows: usize = data.category_rows.iter().map(Vec::len).sum();
+        assert_eq!(rows, BACKGROUND_EXTRACTION_ROWS + 1, "rows stay clickable");
+
+        // A job overtaken by a newer source never lands, even once done.
+        s.set_source_in_background(sample_columns(), large_rows(BACKGROUND_EXTRACTION_ROWS + 1));
+        let stale = s.take_pending_scan().expect("queued");
+        s.set_source(sample_columns(), Arc::new(sample_rows()));
+        assert!(!s.is_scanning(), "small sources extract synchronously");
+        assert_eq!(s.category_count(), 4);
+        if let Some(output) = stale.run() {
+            s.apply_scan(output);
+        }
+        assert_eq!(s.category_count(), 4, "the stale result was dropped");
+    }
+
+    #[gpui::test]
+    fn date_label_drill_matches_formatted_dates(cx: &mut gpui::TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let mut s = ChartState::new(
+            vec![
+                Column::new("day", ColumnKind::Date, 90.0),
+                Column::new("n", ColumnKind::Integer, 90.0),
+            ],
+            Arc::new(vec![
+                vec![CellValue::Date(1_704_100_000), CellValue::Integer(1)],
+                vec![CellValue::Date(1_704_200_000), CellValue::Integer(2)],
+            ]),
+            ChartConfig {
+                label_column: Some(0),
+                ..ChartConfig::default()
+            },
+            crate::grid::theme::GridTheme::default(),
+            false,
+            14.0,
+            focus,
+        );
+        assert_eq!(
+            s.data().expect("data").categories,
+            vec!["2024-01-01", "2024-01-02"],
+            "dates label with the date format, not epoch seconds"
+        );
+        laid_out(&mut s);
+        s.drill_to_host = true;
+        s.source_drill_enabled = true;
+        assert!(s.request_navigate_at(150.0, 150.0));
+        let drill = s.take_pending_source_drill().expect("drill");
+        assert!(drill.label().contains("2024-01-01"), "{}", drill.label());
+        assert!(drill.matches(&[CellValue::Date(1_704_110_000), CellValue::None]));
+        assert!(!drill.matches(&[CellValue::Date(1_704_200_000), CellValue::None]));
     }
 }

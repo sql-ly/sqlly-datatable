@@ -10,7 +10,7 @@
 //! are searched, and the scan is capped at [`MAX_SEARCH_MATCHES`] so a
 //! one-character query over a huge grid can never allocate without bound.
 
-use crate::format::format_cell;
+use crate::format::format_cell_into;
 use crate::grid::state::GridState;
 
 /// Hard cap on collected matches. Navigation and highlighting degrade
@@ -32,14 +32,16 @@ impl GridState {
         self.recompute_search_matches();
         // Focus the first match at or after the current selection so opening
         // the find bar jumps forward from where the user is, not back to row 0.
-        let anchor = self.search_anchor();
-        self.search.active = self.search.matches.iter().position(|&m| m >= anchor).or(
-            if self.search.matches.is_empty() {
-                None
-            } else {
-                Some(0)
-            },
-        );
+        // Matches run in display order (row, then on-screen column), so the
+        // anchor is compared the same way.
+        let (anchor_row, anchor_col) = self.search_anchor();
+        let anchor = (anchor_row, self.display_position(anchor_col));
+        let first_after = self
+            .search
+            .matches
+            .iter()
+            .position(|&(row, col)| (row, self.display_position(col)) >= anchor);
+        self.search.active = first_after.or((!self.search.matches.is_empty()).then_some(0));
         self.scroll_active_match_into_view();
     }
 
@@ -147,8 +149,6 @@ impl GridState {
             self.search.active = None;
             return;
         }
-        let needle = self.search.query.to_lowercase();
-        let ncols = self.data.columns.len();
         // In windowed mode only the resident span can match; scanning the
         // full virtual range would burn O(total_rows) per recompute on a huge
         // spill-backed grid just to skip non-resident rows.
@@ -161,32 +161,7 @@ impl GridState {
             ),
             None => (0, self.display_row_count()),
         };
-        'outer: for dr in start..end {
-            let Some(row_idx) = self.resident_row_for_display(dr) else {
-                continue;
-            };
-            let Some(row) = self.data.rows.get(row_idx) else {
-                continue;
-            };
-            for col in 0..ncols {
-                let Some(cell) = row.get(col) else { continue };
-                let fmt = &self.resolved_formats[col];
-                // Mirror the paint layer: null cells render their placeholder
-                // text (e.g. "NULL"), so that is what the search sees too.
-                let text = if matches!(cell, crate::data::CellValue::None) {
-                    fmt.null.text.clone()
-                } else {
-                    format_cell(cell, fmt).0
-                };
-                if text.to_lowercase().contains(&needle) {
-                    self.search.matches.push((dr, col));
-                    if self.search.matches.len() >= MAX_SEARCH_MATCHES {
-                        self.search.truncated = true;
-                        break 'outer;
-                    }
-                }
-            }
-        }
+        self.scan_search_rows(start, end);
         // Keep the focused match in range after a recompute: clamp an
         // out-of-range index, and adopt the first match when none was focused
         // so the counter and the active highlight always agree.
@@ -197,6 +172,96 @@ impl GridState {
             None => Some(0),
         };
         self.search.match_set = std::sync::Arc::new(self.search.matches.iter().copied().collect());
+    }
+
+    /// Append the matches found in display rows `start..end` (which must
+    /// all follow every row already scanned), honoring the match cap.
+    fn scan_search_rows(&mut self, start: usize, end: usize) {
+        let needle = self.search.query.to_lowercase();
+        // Search what the user sees: displayed columns, in on-screen order,
+        // so next/previous walk left to right and never land on a hidden
+        // column.
+        let columns: &[usize] = &self.display_columns;
+        let lookup = self.row_lookup();
+        let rows = &self.data.rows;
+        let formats = &self.resolved_formats;
+        let room = MAX_SEARCH_MATCHES.saturating_sub(self.search.matches.len());
+        let len = end.saturating_sub(start);
+        // Each worker scans a contiguous run of display rows and stops at
+        // the cap; runs come back in order, so the result is the same as one
+        // sequential pass.
+        let parts = crate::par::map_ranges(len, len * columns.len(), |range| {
+            let mut found = Vec::new();
+            let mut text = String::new();
+            let mut lower = String::new();
+            for dr in (start + range.start)..(start + range.end) {
+                let Some(row) = lookup.resident(dr).and_then(|r| rows.get(r)) else {
+                    continue;
+                };
+                for &col in columns {
+                    let (Some(cell), Some(fmt)) = (row.get(col), formats.get(col)) else {
+                        continue;
+                    };
+                    // Mirror the paint layer: null cells render their
+                    // placeholder text (e.g. "NULL"), so that is what the
+                    // search sees too.
+                    if matches!(cell, crate::data::CellValue::None) {
+                        text.clear();
+                        text.push_str(&fmt.null.text);
+                    } else {
+                        format_cell_into(cell, fmt, &mut text);
+                    }
+                    let hay: &str = if text.is_ascii() {
+                        lower.clear();
+                        lower.push_str(&text);
+                        lower.make_ascii_lowercase();
+                        &lower
+                    } else {
+                        lower = text.to_lowercase();
+                        &lower
+                    };
+                    if hay.contains(needle.as_str()) {
+                        found.push((dr, col));
+                        if found.len() > room {
+                            return found;
+                        }
+                    }
+                }
+            }
+            found
+        });
+        for part in parts {
+            self.search.matches.extend(part);
+        }
+        if self.search.matches.len() >= MAX_SEARCH_MATCHES {
+            self.search.matches.truncate(MAX_SEARCH_MATCHES);
+            self.search.truncated = true;
+        }
+    }
+
+    /// Extend the matches after rows were appended to an unsorted,
+    /// unfiltered, ungrouped grid: display rows before `first_new` are
+    /// unchanged, so only the new ones are scanned.
+    pub(crate) fn extend_search_matches(&mut self, first_new: usize) {
+        if self.search.query.is_empty() || self.search.truncated {
+            return;
+        }
+        let before = self.search.matches.len();
+        let end = match self.window {
+            Some(w) => w
+                .offset
+                .saturating_add(self.data.rows.len())
+                .min(w.total_rows),
+            None => self.display_row_count(),
+        };
+        self.scan_search_rows(first_new, end);
+        if self.search.matches.len() != before {
+            if self.search.active.is_none() {
+                self.search.active = Some(0);
+            }
+            let set = std::sync::Arc::make_mut(&mut self.search.match_set);
+            set.extend(self.search.matches[before..].iter().copied());
+        }
     }
 
     /// `(display_row, col)` used as the "start from here" point when focusing

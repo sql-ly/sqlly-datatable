@@ -181,7 +181,30 @@ pub struct ColumnConditionals {
     pub stats: Option<(f64, f64)>,
 }
 
+/// `stats` widened by column `ci` of `rows` (finite numeric cells only).
+fn fold_stats(stats: Option<(f64, f64)>, rows: &[Vec<CellValue>], ci: usize) -> Option<(f64, f64)> {
+    let (mut min, mut max) = stats.unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
+    for v in rows
+        .iter()
+        .filter_map(|row| row.get(ci).and_then(numeric_value))
+    {
+        min = min.min(v);
+        max = max.max(v);
+    }
+    (min <= max).then_some((min, max))
+}
+
 impl ColumnConditionals {
+    /// Whether a color scale or data bar needs the column's min/max.
+    fn needs_stats(&self) -> bool {
+        self.kinds.iter().any(|k| {
+            matches!(
+                k,
+                ConditionalKind::ColorScale { .. } | ConditionalKind::DataBar { .. }
+            )
+        })
+    }
+
     /// Evaluate this column's rules against one cell.
     ///
     /// Returns `None` when nothing applies. Composition:
@@ -294,9 +317,26 @@ impl ResolvedConditionals {
             .collect();
         for rule in rules {
             let target = rule.column.to_lowercase();
+            // Text conditions compare case-insensitively; lower-case the
+            // operand once here instead of per cell per paint.
+            let kind = match &rule.kind {
+                ConditionalKind::Rule { condition, style } => ConditionalKind::Rule {
+                    condition: match condition {
+                        ConditionalCondition::EqualsText(t) => {
+                            ConditionalCondition::EqualsText(t.to_lowercase())
+                        }
+                        ConditionalCondition::ContainsText(t) => {
+                            ConditionalCondition::ContainsText(t.to_lowercase())
+                        }
+                        other => other.clone(),
+                    },
+                    style: *style,
+                },
+                other => other.clone(),
+            };
             for (ci, col) in columns.iter().enumerate() {
                 if col.name.to_lowercase() == target {
-                    cols[ci].kinds.push(rule.kind.clone());
+                    cols[ci].kinds.push(kind.clone());
                 }
             }
         }
@@ -304,28 +344,23 @@ impl ResolvedConditionals {
             return Self::default();
         }
         for (ci, cc) in cols.iter_mut().enumerate() {
-            let needs_stats = cc.kinds.iter().any(|k| {
-                matches!(
-                    k,
-                    ConditionalKind::ColorScale { .. } | ConditionalKind::DataBar { .. }
-                )
-            });
-            if !needs_stats {
+            if !cc.needs_stats() {
                 continue;
             }
-            let mut min = f64::INFINITY;
-            let mut max = f64::NEG_INFINITY;
-            for row in rows {
-                if let Some(v) = row.get(ci).and_then(numeric_value) {
-                    min = min.min(v);
-                    max = max.max(v);
-                }
-            }
-            if min <= max {
-                cc.stats = Some((min, max));
-            }
+            cc.stats = fold_stats(None, rows, ci);
         }
         Self { columns: cols }
+    }
+
+    /// Fold freshly appended `rows` into the color-scale / data-bar
+    /// statistics. Appending only widens a min/max, so this is O(new rows)
+    /// and equivalent to re-resolving over the whole set.
+    pub fn extend_stats(&mut self, rows: &[Vec<CellValue>]) {
+        for (ci, cc) in self.columns.iter_mut().enumerate() {
+            if cc.needs_stats() {
+                cc.stats = fold_stats(cc.stats, rows, ci);
+            }
+        }
     }
 
     /// `true` when conditional formatting is entirely inactive. Paint gates
@@ -365,13 +400,30 @@ fn condition_matches(condition: &ConditionalCondition, cell: &CellValue) -> bool
             let (lo, hi) = (a.min(*b), a.max(*b));
             v >= lo && v <= hi
         }),
-        ConditionalCondition::EqualsText(s) => {
-            matches!(cell, CellValue::Text(t) if t.to_lowercase() == s.to_lowercase())
-        }
-        ConditionalCondition::ContainsText(s) => {
-            matches!(cell, CellValue::Text(t) if t.to_lowercase().contains(&s.to_lowercase()))
-        }
+        // Operands arrive lower-cased from `ResolvedConditionals::resolve`
+        // (lowering an already-lower operand is a no-op, so direct
+        // `evaluate` calls on hand-built kinds stay correct).
+        ConditionalCondition::EqualsText(s) => match cell {
+            CellValue::Text(t) if t.is_ascii() && s.is_ascii() => t.eq_ignore_ascii_case(s),
+            CellValue::Text(t) => t.to_lowercase() == s.to_lowercase(),
+            _ => false,
+        },
+        ConditionalCondition::ContainsText(s) => match cell {
+            CellValue::Text(t) if t.is_ascii() && s.is_ascii() => {
+                contains_ignore_ascii_case(t.as_bytes(), s.as_bytes())
+            }
+            CellValue::Text(t) => t.to_lowercase().contains(&s.to_lowercase()),
+            _ => false,
+        },
     }
+}
+
+/// ASCII case-insensitive substring test without allocating.
+fn contains_ignore_ascii_case(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || hay
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn lerp_color(min: RgbaColor, max: RgbaColor, t: f32) -> RgbaColor {

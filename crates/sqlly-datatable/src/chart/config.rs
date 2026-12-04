@@ -217,7 +217,7 @@ impl Default for ChartConfig {
 }
 
 impl ChartConfig {
-    /// The next [`top_n`] value in the sidebar's limit cycle.
+    /// The next [`Self::top_n`] value in the sidebar's limit cycle.
     #[must_use]
     pub fn next_top_n(&self) -> usize {
         match self.top_n {

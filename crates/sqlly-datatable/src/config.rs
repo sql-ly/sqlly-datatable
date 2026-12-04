@@ -1,7 +1,7 @@
 //! Grid-wide configuration: per-kind formatting rules, per-column overrides,
 //! and key bindings.
 //!
-//! [`GridConfig`] is cheap to clone. [`GridConfig::resolve`] and
+//! [`GridConfig::resolve`] and
 //! [`GridConfig::resolve_all`] turn a column index into a fully-merged
 //! [`ResolvedColumnFormat`]; the grid caches the resolved list on its state
 //! so this work does not repeat on every paint.
@@ -27,10 +27,15 @@ pub enum TextCase {
     None,
 }
 
+/// What [`StringFormat::max_length`] does to longer text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TruncationBehavior {
+    /// Keep `max_length - 3` characters and append `...`.
     Ellipsis,
+    /// Keep the first `max_length` characters.
     CutOff,
+    /// Keep the whole text. Grid cells paint a single line and clip what
+    /// does not fit; copy and export keep every character.
     Wrap,
 }
 

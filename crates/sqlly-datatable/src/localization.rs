@@ -1,6 +1,7 @@
 //! Host-injected localization with standalone English defaults.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Translates one complete message, including any named placeholder values.
@@ -23,12 +24,22 @@ where
 
 static TRANSLATOR: RwLock<Option<Arc<dyn Translator>>> = RwLock::new(None);
 
+/// Bumped whenever the translator changes, so caches of rendered text know
+/// to re-translate.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes every time a translator is installed or cleared.
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
 /// Install the process-wide translator used by every grid, chart, and pivot.
 /// Call during application startup and again whenever the language changes.
 pub fn install_translator(translator: impl Translator) {
     *TRANSLATOR
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(translator));
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Restore the built-in English messages for all subsequently rendered text.
@@ -36,6 +47,7 @@ pub fn clear_translator() {
     *TRANSLATOR
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Translate a message without placeholder arguments.

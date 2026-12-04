@@ -1,5 +1,5 @@
-//! Canvas painter for the chart tab, plus the geometry mirror used by
-//! click-to-navigate hit testing.
+//! Canvas painter for the chart tab, plus the click-to-navigate hit test
+//! (both laid out by [`super::layout`]).
 //!
 //! The painter is a port of the chart renderer the host app shipped
 //! in-tree: gridlines + right-aligned tick labels, grouped bars, gapped
@@ -10,11 +10,12 @@
 
 use gpui::{point, px, size, App, Bounds, Hsla, PaintQuad, Point, TextAlign, Window};
 
-use crate::grid::paint::{default_char_width, grid_font};
+use crate::grid::paint::grid_font;
 use crate::grid::theme::GridTheme;
 
 use super::config::ChartKind;
-use super::model::{format_tick, AxisScale, HistogramBins};
+use super::layout::{slices, Area, CartesianLayout, RadialLayout};
+use super::model::{AxisScale, HistogramBins};
 
 /// Hue step (golden ratio conjugate) between consecutive series colors —
 /// maximally distant hues for any prefix of the series.
@@ -31,10 +32,12 @@ pub(crate) struct PaintSeries {
     pub(crate) values: Vec<Option<f64>>,
 }
 
-/// Everything the paint closure needs, resolved on the render pass (theme
-/// reads happen here; the closure is `'static`). Also the input to
-/// [`super::svg::chart_svg`] — legend-hidden entries are already excluded by
-/// the time a `ChartPaint` exists — and to [`ChartPaint::hit_test`].
+/// Everything the paint closure needs, resolved once per data/theme change
+/// (theme reads happen here; the closure is `'static`) and shared by
+/// reference across frames. Also the input to [`super::svg::chart_svg`] —
+/// legend-hidden entries are already excluded by the time a `ChartPaint`
+/// exists — and to its hit testing. It holds only what is drawn:
+/// the source rows behind each mark stay in the chart data.
 #[derive(Clone)]
 pub struct ChartPaint {
     /// Chart kind being painted.
@@ -47,13 +50,13 @@ pub struct ChartPaint {
     /// to the ORIGINAL category index so hiding a slice never recolors the
     /// rest.
     pub(crate) slice_colors: Vec<Hsla>,
-    /// Source rows behind each displayed category — the click-to-navigate
-    /// payload. For histograms these are the rows inside each bin.
-    pub(crate) category_rows: Vec<Vec<usize>>,
+    /// The data category each painted category came from, when hidden
+    /// slices were left out (empty: the same index).
+    pub(crate) category_index: Vec<usize>,
     /// Value axis (zero-floored for bar-like kinds).
     pub(crate) axis: AxisScale,
     /// Theme snapshot the derived colors came from (used by the radial
-    /// slice-color fallback).
+    /// slice-color fallback, and to tell when a cached paint is stale).
     pub(crate) theme: GridTheme,
     /// Plot background.
     pub(crate) background: Hsla,
@@ -128,7 +131,7 @@ impl ChartPaint {
         categories: Vec<String>,
         series: Vec<PaintSeries>,
         slice_colors: Vec<Hsla>,
-        category_rows: Vec<Vec<usize>>,
+        category_index: Vec<usize>,
         theme: &GridTheme,
         font_size: f32,
     ) -> Self {
@@ -138,7 +141,7 @@ impl ChartPaint {
             categories,
             series,
             slice_colors,
-            category_rows,
+            category_index,
             axis,
             theme: theme.clone(),
             background: theme.bg,
@@ -148,14 +151,11 @@ impl ChartPaint {
         }
     }
 
-    /// Bins become the categories (labeled with their value ranges), the
-    /// counts become a single bar series on a zero-floored axis, and
-    /// `bin_rows` (source rows per bin, in bin order) rides along as the
-    /// click-to-navigate payload.
+    /// Bins become the categories (labeled with their value ranges) and the
+    /// counts a single bar series on a zero-floored axis.
     pub(crate) fn from_histogram(
         name: &str,
         bins: &HistogramBins,
-        bin_rows: Vec<Vec<usize>>,
         theme: &GridTheme,
         font_size: f32,
     ) -> Self {
@@ -174,21 +174,41 @@ impl ChartPaint {
             categories,
             series,
             Vec::new(),
-            bin_rows,
+            Vec::new(),
             theme,
             font_size,
         )
     }
 
-    /// The source rows a click at grid-relative `(x, y)` inside a
-    /// `width` × `height` plot lands on, as a `(category, series)` hit.
-    ///
-    /// For cartesian kinds any click inside the plot area resolves to the
-    /// category slot it falls in (the plot's margins mirror the painter's,
-    /// with the left gutter estimated from character widths — a few pixels
-    /// of drift at the very left edge is fine for hit testing). For radial
-    /// kinds the click must land inside a slice ring segment, replicating
-    /// the painter's sweep accumulation exactly.
+    /// Font size of tick and category labels.
+    pub(crate) fn tick_font_size(&self) -> f32 {
+        self.font_size * 0.85
+    }
+
+    /// Whether this is a pie or donut.
+    pub(crate) fn is_radial(&self) -> bool {
+        matches!(self.kind, ChartKind::Pie | ChartKind::Donut)
+    }
+
+    /// The data category behind painted category `category`.
+    pub(crate) fn data_category(&self, category: usize) -> usize {
+        self.category_index
+            .get(category)
+            .copied()
+            .unwrap_or(category)
+    }
+
+    /// The color of radial slice `index`.
+    pub(crate) fn slice_color(&self, index: usize) -> Hsla {
+        self.slice_colors
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| category_color(&self.theme, index))
+    }
+
+    /// The mark a click at plot-relative `(x, y)` inside a `width` ×
+    /// `height` plot lands on, as a painted `(category, series)` hit. Uses
+    /// the same layout as the painter (see [`super::layout`]).
     pub(crate) fn hit_test(
         &self,
         width: f32,
@@ -196,123 +216,38 @@ impl ChartPaint {
         x: f32,
         y: f32,
     ) -> Option<(usize, Option<usize>)> {
-        let n = self.categories.len();
-        if n == 0 || self.series.is_empty() {
-            return None;
+        let area = Area::new(0.0, 0.0, width, height);
+        if self.is_radial() {
+            let values = &self.series.first()?.values;
+            return RadialLayout::new(self.kind, area)
+                .hit(values, x, y)
+                .map(|category| (category, None));
         }
-        if matches!(self.kind, ChartKind::Pie | ChartKind::Donut) {
-            return self.hit_test_radial(width, height, x, y);
-        }
-        // Estimated left gutter: widest tick label approximated from the
-        // monospace advance width, same margins as the painter otherwise.
-        let tick_fs = self.font_size * 0.85;
-        let widest_tick_chars = self
-            .axis
-            .ticks()
-            .iter()
-            .map(|t| format_tick(*t).chars().count())
-            .max()
-            .unwrap_or(1) as f32;
-        let left = default_char_width(tick_fs) * widest_tick_chars + 14.0;
-        let right = 10.0;
-        let top = 8.0;
-        let bottom = self.font_size * 1.4 + 8.0;
-        let plot_w = width - left - right;
-        let plot_h = height - top - bottom;
-        if plot_w < 20.0 || plot_h < 20.0 {
-            return None;
-        }
-        if x < left || x > left + plot_w || y < top || y > top + plot_h {
-            return None;
-        }
-        let cat_w = plot_w / n as f32;
-        // A category without recorded rows still answers: over a row source
-        // its rows are found by a drill instead (`ChartState::mark_drill`).
-        let category = (((x - left) / cat_w).floor() as usize).min(n - 1);
-        // For grouped bars, report the series whose bar occupies the click
-        // column when that series has a value there; anything else reports
-        // the whole category (line/scatter/area marks overlap slots).
-        if self.kind == ChartKind::Bar && self.series.len() > 1 {
-            let band = (cat_w * 0.72).max(1.0);
-            let bar_w = (band / self.series.len() as f32).max(1.0);
-            let group_x = category as f32 * cat_w + (cat_w - band) / 2.0;
-            let into = x - left - group_x;
-            if into >= 0.0 && into <= band {
-                let series = (into / bar_w).floor() as usize;
-                if series < self.series.len()
-                    && series_index_has_value(&self.series[series], category)
-                {
-                    return Some((category, Some(series)));
-                }
-            }
-        }
-        Some((category, None))
-    }
-
-    /// Radial hit test: ring containment (donut hole excluded) plus sweep
-    /// accumulation identical to `paint_radial`.
-    fn hit_test_radial(
-        &self,
-        width: f32,
-        height: f32,
-        x: f32,
-        y: f32,
-    ) -> Option<(usize, Option<usize>)> {
-        let values = &self.series.first()?.values;
-        let total: f64 = values
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|value| *value > 0.0)
-            .sum();
-        if total <= 0.0 {
-            return None;
-        }
-        let center_x = width / 2.0;
-        let center_y = height / 2.0;
-        let outer = (width.min(height) * 0.4).max(1.0);
-        let inner = if self.kind == ChartKind::Donut {
-            outer * 0.56
-        } else {
-            0.0
-        };
-        let dx = x - center_x;
-        let dy = y - center_y;
-        let r = dx.hypot(dy);
-        if r > outer || r < inner {
-            return None;
-        }
-        let rel = (((dy.atan2(dx) + std::f32::consts::FRAC_PI_2) % std::f32::consts::TAU)
-            + std::f32::consts::TAU)
-            % std::f32::consts::TAU;
-        let mut angle = 0f32;
-        for (index, value) in values.iter().enumerate() {
-            let value = value.unwrap_or(0.0).max(0.0);
-            if value == 0.0 {
-                continue;
-            }
-            let sweep = (value / total) as f32 * std::f32::consts::TAU;
-            angle += sweep;
-            if rel <= angle {
-                return Some((index, None));
-            }
-        }
-        None
+        CartesianLayout::new(self, area)?.hit(self, x, y)
     }
 
     /// Paint the whole plot into `bounds`: gridlines + tick labels, marks
     /// (grouped bars or per-series polylines with gaps at NULLs), and
-    /// thinned category labels. Radial kinds go through
-    /// `paint_radial_chart` and paint no axes.
+    /// thinned category labels. Radial kinds go through `paint_radial` and
+    /// paint no axes.
     pub(crate) fn paint(&self, bounds: Bounds<gpui::Pixels>, window: &mut Window, cx: &mut App) {
-        let n = self.categories.len();
-        let n_series = self.series.len();
-        if n == 0 || n_series == 0 {
+        let area = Area::new(
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
+        if self.is_radial() {
+            self.paint_radial(area, window);
             return;
         }
+        let Some(layout) = CartesianLayout::new(self, area) else {
+            return;
+        };
+        let n = self.categories.len();
         let text_system = window.text_system().clone();
         let font = grid_font();
-        let tick_fs = self.font_size * 0.85;
+        let tick_fs = self.tick_font_size();
         let line_height = |fs: f32| px(fs * 1.4);
         let shape = |text: &str, color: Hsla, fs: f32| {
             // Category labels come from data: one paintable line.
@@ -327,47 +262,17 @@ impl ChartPaint {
             };
             text_system.shape_line(text.to_owned().into(), px(fs), &[run], None)
         };
-
-        // Layout: the left gutter fits the widest tick label; the bottom
-        // band holds one row of category labels.
-        let ticks = self.axis.ticks();
-        let tick_lines: Vec<(f64, gpui::ShapedLine)> = ticks
-            .iter()
-            .map(|&t| (t, shape(&format_tick(t), self.text_dim, tick_fs)))
-            .collect();
-        let widest_tick = tick_lines
-            .iter()
-            .map(|(_, l)| f32::from(l.width))
-            .fold(0.0f32, f32::max);
-        let ox = f32::from(bounds.origin.x);
-        let oy = f32::from(bounds.origin.y);
-        let w = f32::from(bounds.size.width);
-        let h = f32::from(bounds.size.height);
-        if matches!(self.kind, ChartKind::Pie | ChartKind::Donut) {
-            self.paint_radial(ox, oy, w, h, window);
-            return;
-        }
-        let left = widest_tick + 14.0;
-        let right = 10.0;
-        let top = 8.0;
-        let bottom = self.font_size * 1.4 + 8.0;
-        let plot_w = w - left - right;
-        let plot_h = h - top - bottom;
-        if plot_w < 20.0 || plot_h < 20.0 {
-            return;
-        }
-        let x0 = ox + left;
-        let y0 = oy + top;
-        let y_of = |v: f64| y0 + plot_h * (1.0 - self.axis.fraction(v) as f32);
+        let (x0, plot_w) = (layout.x0, layout.plot_w);
 
         // Gridlines + right-aligned tick labels.
-        for (t, line) in &tick_lines {
-            let y = y_of(*t);
+        for t in self.axis.ticks() {
+            let y = layout.y_of(t);
             fill_quad(window, x0, y, plot_w, 1.0, self.grid_line);
+            let line = shape(&self.axis.tick_label(t), self.text_dim, tick_fs);
             let lw = f32::from(line.width);
             let _ = line.paint(
                 Point {
-                    x: px(x0 - lw - 6.0),
+                    x: px((x0 - lw - 6.0).max(area.x)),
                     y: px(y - tick_fs * 0.7),
                 },
                 line_height(tick_fs),
@@ -378,42 +283,15 @@ impl ChartPaint {
             );
         }
 
-        let cat_w = plot_w / n as f32;
         match self.kind {
             ChartKind::Bar | ChartKind::Histogram => {
-                // Grouped bars around a zero baseline (the axis includes zero by
-                // construction). A present zero value paints a 1px sliver — an
-                // honest "zero", visually distinct from a NULL gap's nothing.
-                // Histogram bins are contiguous: the band is the full category
-                // slot (bars touch, minus the 1px hairline) instead of the
-                // grouped 72% band.
-                let baseline = y_of(0.0);
-                let band = if self.kind == ChartKind::Histogram {
-                    cat_w.max(1.0)
-                } else {
-                    (cat_w * 0.72).max(1.0)
-                };
-                let bar_w = (band / n_series as f32).max(1.0);
                 for ci in 0..n {
-                    let group_x = x0 + ci as f32 * cat_w + (cat_w - band) / 2.0;
                     for (si, series) in self.series.iter().enumerate() {
                         let Some(v) = series.values.get(ci).copied().flatten() else {
                             continue;
                         };
-                        let yv = y_of(v);
-                        let (bar_y, bar_h) = if yv <= baseline {
-                            (yv, baseline - yv)
-                        } else {
-                            (baseline, yv - baseline)
-                        };
-                        fill_quad(
-                            window,
-                            group_x + si as f32 * bar_w,
-                            bar_y,
-                            (bar_w - 1.0).max(1.0),
-                            bar_h.max(1.0),
-                            series.color,
-                        );
+                        let (x, y, w, h) = layout.bar(ci, si, v);
+                        fill_quad(window, x, y, w, h, series.color);
                     }
                 }
             }
@@ -421,13 +299,12 @@ impl ChartPaint {
                 // One polyline per series, broken at NULL gaps. A run of a single
                 // point (isolated between gaps) paints a small marker instead —
                 // a stroke needs two points to exist.
-                let x_center = |ci: usize| x0 + (ci as f32 + 0.5) * cat_w;
+                let baseline = layout.y_of(0.0);
                 for series in &self.series {
                     let color = series.color;
                     let mut run: Vec<(f32, f32)> = Vec::new();
                     let flush = |run: &mut Vec<(f32, f32)>, window: &mut Window| {
                         if self.kind == ChartKind::Area && !run.is_empty() {
-                            let baseline = y_of(0.0);
                             let mut area = gpui::PathBuilder::fill();
                             area.move_to(point(px(run[0].0), px(baseline)));
                             for &(x, y) in run.iter() {
@@ -455,7 +332,7 @@ impl ChartPaint {
                     };
                     for ci in 0..n {
                         match series.values.get(ci).copied().flatten() {
-                            Some(v) => run.push((x_center(ci), y_of(v))),
+                            Some(v) => run.push((layout.x_center(ci), layout.y_of(v))),
                             None => flush(&mut run, window),
                         }
                     }
@@ -463,14 +340,13 @@ impl ChartPaint {
                 }
             }
             ChartKind::Scatter => {
-                let x_center = |ci: usize| x0 + (ci as f32 + 0.5) * cat_w;
                 for series in &self.series {
                     for ci in 0..n {
                         if let Some(value) = series.values.get(ci).copied().flatten() {
                             fill_quad(
                                 window,
-                                x_center(ci) - 3.0,
-                                y_of(value) - 3.0,
+                                layout.x_center(ci) - 3.0,
+                                layout.y_of(value) - 3.0,
                                 6.0,
                                 6.0,
                                 series.color,
@@ -479,18 +355,15 @@ impl ChartPaint {
                     }
                 }
             }
-            ChartKind::Pie | ChartKind::Donut => {
-                unreachable!("radial charts return before axes")
-            }
+            // Laid out radially above.
+            ChartKind::Pie | ChartKind::Donut => {}
         }
 
         // Category labels: thinned so they never overlap, each truncated to
         // its slot the same way the grid truncates cell text.
-        let label_y = y0 + plot_h + 5.0;
-        let min_label_w = 56.0f32;
-        let step = ((min_label_w / cat_w).ceil() as usize).max(1);
-        let slot_w = cat_w * step as f32 - 6.0;
-        for ci in (0..n).step_by(step) {
+        let label_y = layout.label_y();
+        let slot_w = layout.label_slot_w();
+        for ci in (0..n).step_by(layout.label_step()) {
             let text = &self.categories[ci];
             let mut line = shape(text, self.text_dim, tick_fs);
             if f32::from(line.width) > slot_w {
@@ -502,8 +375,9 @@ impl ChartPaint {
                 line = shape(truncated, self.text_dim, tick_fs);
             }
             let lw = f32::from(line.width);
-            let center = x0 + (ci as f32 + 0.5) * cat_w;
-            let x = (center - lw / 2.0).max(x0).min(x0 + plot_w - lw);
+            let x = (layout.x_center(ci) - lw / 2.0)
+                .max(x0)
+                .min(x0 + plot_w - lw);
             let _ = line.paint(
                 Point {
                     x: px(x),
@@ -519,81 +393,25 @@ impl ChartPaint {
     }
 
     /// Paint a pie/donut: slices are swept clockwise from 12 o'clock, each
-    /// a filled polygon sampled along its arc (donut slices also return
-    /// along the inner radius).
-    fn paint_radial(&self, ox: f32, oy: f32, width: f32, height: f32, window: &mut Window) {
+    /// a filled polygon sampled along its arc.
+    fn paint_radial(&self, area: Area, window: &mut Window) {
         let Some(values) = self.series.first().map(|series| &series.values) else {
             return;
         };
-        let total: f64 = values
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|value| *value > 0.0)
-            .sum();
-        if total <= 0.0 {
-            return;
-        }
-        let center_x = ox + width / 2.0;
-        let center_y = oy + height / 2.0;
-        let outer = (width.min(height) * 0.4).max(1.0);
-        let inner = if self.kind == ChartKind::Donut {
-            outer * 0.56
-        } else {
-            0.0
-        };
-        let mut start = -std::f32::consts::FRAC_PI_2;
-        for (index, value) in values.iter().enumerate() {
-            let value = value.unwrap_or(0.0).max(0.0);
-            if value == 0.0 {
-                continue;
-            }
-            let sweep = (value / total) as f32 * std::f32::consts::TAU;
-            let end = start + sweep;
-            let steps = ((sweep / std::f32::consts::TAU * 96.0).ceil() as usize).clamp(2, 96);
-            let mut points = Vec::with_capacity(steps * 2 + 3);
-            if inner == 0.0 {
-                points.push(point(px(center_x), px(center_y)));
-            } else {
-                points.push(point(
-                    px(center_x + inner * start.cos()),
-                    px(center_y + inner * start.sin()),
-                ));
-            }
-            for step in 0..=steps {
-                let angle = start + sweep * step as f32 / steps as f32;
-                points.push(point(
-                    px(center_x + outer * angle.cos()),
-                    px(center_y + outer * angle.sin()),
-                ));
-            }
-            if inner > 0.0 {
-                for step in (0..=steps).rev() {
-                    let angle = start + sweep * step as f32 / steps as f32;
-                    points.push(point(
-                        px(center_x + inner * angle.cos()),
-                        px(center_y + inner * angle.sin()),
-                    ));
-                }
-            }
+        let layout = RadialLayout::new(self.kind, area);
+        for slice in slices(values) {
+            let points: Vec<Point<gpui::Pixels>> = layout
+                .outline(slice)
+                .into_iter()
+                .map(|(x, y)| point(px(x), px(y)))
+                .collect();
             let mut path = gpui::PathBuilder::fill();
             path.add_polygon(&points, true);
             if let Ok(path) = path.build() {
-                let color = self
-                    .slice_colors
-                    .get(index)
-                    .copied()
-                    .unwrap_or_else(|| category_color(&self.theme, index));
-                window.paint_path(path, color);
+                window.paint_path(path, self.slice_color(slice.index));
             }
-            start = end;
         }
     }
-}
-
-/// Whether `series` has a value (not a gap) at `category`.
-fn series_index_has_value(series: &PaintSeries, category: usize) -> bool {
-    series.values.get(category).is_some_and(|v| v.is_some())
 }
 
 /// Fill an axis-aligned rectangle. Same shape as the grid painter's quad

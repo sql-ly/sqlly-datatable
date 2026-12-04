@@ -12,55 +12,100 @@ use crate::config::{
 };
 use crate::data::{CellValue, ColumnKind};
 use crate::decimal::ExactDecimal;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 // `std::time::SystemTime::now()` is unimplemented on wasm32-unknown-unknown
 // (it panics), so the web build reads the clock through `web-time`, which has
 // an identical API backed by the JS `Date`.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(target_family = "wasm")]
+#[cfg(target_arch = "wasm32")]
 use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Format any cell into the user-visible text plus a "is negative" flag that
 /// lets paint code color it red without re-parsing the text.
 #[must_use]
 pub fn format_cell(value: &CellValue, fmt: &ResolvedColumnFormat) -> (String, bool) {
-    let (text, is_neg) = match (value, &fmt.kind) {
+    let mut out = String::new();
+    let negative = format_cell_into(value, fmt, &mut out);
+    (out, negative)
+}
+
+/// [`format_cell`] into a caller-owned buffer, which is cleared first.
+/// Returns the "is negative" flag. Reusing one buffer across many cells (a
+/// paint pass, an export, a filter scan) avoids an allocation per cell.
+pub fn format_cell_into(value: &CellValue, fmt: &ResolvedColumnFormat, out: &mut String) -> bool {
+    out.clear();
+    let negative = match (value, &fmt.kind) {
         (CellValue::Text(s), ColumnKind::Text) => {
-            let s = if fmt.replacement_timing == ReplacementTiming::BeforeFormat {
-                apply_replacements(s, &fmt.replacements)
+            if fmt.replacement_timing == ReplacementTiming::BeforeFormat
+                && !fmt.replacements.is_empty()
+            {
+                let replaced = apply_replacements(s, &fmt.replacements);
+                write_string(out, &replaced, &fmt.string);
             } else {
-                s.clone()
-            };
-            (format_string(&s, &fmt.string), false)
+                write_string(out, s, &fmt.string);
+            }
+            false
         }
-        (CellValue::Integer(v), ColumnKind::Integer) => (format_integer(*v, &fmt.number), *v < 0),
-        (CellValue::Decimal(v), ColumnKind::Decimal) => (format_number(*v, &fmt.number), *v < 0.0),
+        (CellValue::Integer(v), ColumnKind::Integer) => {
+            write_integer(out, *v, &fmt.number);
+            *v < 0
+        }
+        (CellValue::Decimal(v), ColumnKind::Decimal | ColumnKind::Integer) => {
+            write_number(out, *v, &fmt.number);
+            *v < 0.0
+        }
         (CellValue::Integer(v), ColumnKind::Decimal) => {
-            (format_integer_as_decimal(*v, &fmt.number), *v < 0)
+            if fmt.number.decimals == 0 {
+                write_integer(out, *v, &fmt.number);
+            } else {
+                write_number(out, *v as f64, &fmt.number);
+            }
+            *v < 0
         }
-        (CellValue::Decimal(v), ColumnKind::Integer) => (format_number(*v, &fmt.number), *v < 0.0),
         (CellValue::ExactDecimal(d), ColumnKind::Decimal | ColumnKind::Integer) => {
-            (format_exact_decimal(d, &fmt.number), d.is_negative())
+            out.push_str(&format_exact_decimal(d, &fmt.number));
+            d.is_negative()
         }
-        (CellValue::Date(ts), ColumnKind::Date) => (format_date(*ts, &fmt.date), false),
-        (CellValue::Boolean(b), ColumnKind::Boolean) => (format_boolean(*b, &fmt.boolean), false),
-        (CellValue::None, _) => (String::new(), false),
-        (CellValue::Text(s), _) => (s.clone(), false),
-        (CellValue::Integer(v), _) => (v.to_string(), *v < 0),
-        (CellValue::Decimal(v), _) => (v.to_string(), *v < 0.0),
-        (CellValue::ExactDecimal(d), _) => (d.as_str().to_owned(), d.is_negative()),
-        (CellValue::Date(ts), _) => (format_date(*ts, &fmt.date), false),
-        (CellValue::Boolean(b), _) => (format_boolean(*b, &fmt.boolean), false),
+        (CellValue::Date(ts), _) => {
+            write_date(out, *ts, &fmt.date);
+            false
+        }
+        (CellValue::Boolean(b), ColumnKind::Boolean) => {
+            write_boolean(out, *b, &fmt.boolean);
+            false
+        }
+        (CellValue::None, _) => false,
+        (CellValue::Text(s), _) => {
+            out.push_str(s);
+            false
+        }
+        (CellValue::Integer(v), _) => {
+            let _ = write!(out, "{v}");
+            *v < 0
+        }
+        (CellValue::Decimal(v), _) => {
+            let _ = write!(out, "{v}");
+            *v < 0.0
+        }
+        (CellValue::ExactDecimal(d), _) => {
+            out.push_str(d.as_str());
+            d.is_negative()
+        }
+        (CellValue::Boolean(b), _) => {
+            write_boolean(out, *b, &fmt.boolean);
+            false
+        }
     };
 
-    let text = if fmt.replacement_timing == ReplacementTiming::AfterFormat {
-        apply_replacements(&text, &fmt.replacements)
-    } else {
-        text
-    };
-
-    (text, is_neg)
+    if fmt.replacement_timing == ReplacementTiming::AfterFormat && !fmt.replacements.is_empty() {
+        if let Cow::Owned(replaced) = apply_replacements(out, &fmt.replacements) {
+            *out = replaced;
+        }
+    }
+    negative
 }
 
 /// Format a `CellValue::Integer` against a [`NumberFormat`] without first
@@ -68,36 +113,49 @@ pub fn format_cell(value: &CellValue, fmt: &ResolvedColumnFormat) -> (String, bo
 /// larger than `2^53`.
 #[must_use]
 pub fn format_integer(value: i64, fmt: &NumberFormat) -> String {
-    if fmt.decimals == 0 {
-        let magnitude = value.unsigned_abs();
-        let body = fmt
-            .metric
-            .as_ref()
-            .filter(|metric| magnitude >= metric.threshold)
-            .and_then(|metric| metric_body(magnitude as f64, metric, fmt))
-            .unwrap_or_else(|| {
-                let raw = magnitude.to_string();
-                if fmt.thousands_separator {
-                    group_digits(&raw, fmt.thousands_char)
-                } else {
-                    raw
-                }
-            });
-        with_sign(body, value < 0, fmt)
-    } else {
-        // Decimals require a fractional part; route through `format_number`.
-        // We accept the f64 round-trip because the user explicitly asked for
-        // fractional display.
-        format_number(value as f64, fmt)
-    }
+    let mut out = String::new();
+    write_integer(&mut out, value, fmt);
+    out
 }
 
-fn format_integer_as_decimal(value: i64, fmt: &NumberFormat) -> String {
-    if fmt.decimals == 0 {
-        format_integer(value, fmt)
-    } else {
-        format_number(value as f64, fmt)
+fn write_integer(out: &mut String, value: i64, fmt: &NumberFormat) {
+    if fmt.decimals != 0 {
+        // Decimals require a fractional part; route through the f64 path.
+        // We accept the f64 round-trip because the user explicitly asked for
+        // fractional display.
+        write_number(out, value as f64, fmt);
+        return;
     }
+    let magnitude = value.unsigned_abs();
+    if let Some(body) = fmt
+        .metric
+        .as_ref()
+        .filter(|metric| magnitude >= metric.threshold)
+        .and_then(|metric| metric_body(magnitude as f64, metric, fmt))
+    {
+        write_signed(out, value < 0, fmt, |out| out.push_str(&body));
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let plain = u64_digits(magnitude, &mut digits);
+    write_signed(out, value < 0, fmt, |out| {
+        push_localized_digits(out, plain, fmt);
+    });
+}
+
+/// The decimal digits of `n`, written into the end of `buf`.
+fn u64_digits(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // Only ASCII digits were written.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 /// Format a `f64` against a [`NumberFormat`]. Negative formatting
@@ -105,17 +163,65 @@ fn format_integer_as_decimal(value: i64, fmt: &NumberFormat) -> String {
 /// decimal character, and metric reduction are driven by the format options.
 #[must_use]
 pub fn format_number(value: f64, fmt: &NumberFormat) -> String {
+    let mut out = String::new();
+    write_number(&mut out, value, fmt);
+    out
+}
+
+fn write_number(out: &mut String, value: f64, fmt: &NumberFormat) {
     let abs = value.abs();
-    let reduced = fmt
+    if let Some(body) = fmt
         .metric
         .as_ref()
         .filter(|metric| abs.is_finite() && abs >= metric.threshold as f64)
-        .and_then(|metric| metric_body(abs, metric, fmt));
-    let body = reduced.unwrap_or_else(|| {
-        let num_str = format!("{abs:.*}", fmt.decimals);
-        localize_digits(&num_str, fmt)
+        .and_then(|metric| metric_body(abs, metric, fmt))
+    {
+        write_signed(out, value < 0.0, fmt, |out| out.push_str(&body));
+        return;
+    }
+    with_scratch(|plain| {
+        plain_fixed_into(plain, abs, fmt.decimals);
+        write_signed(out, value < 0.0, fmt, |out| {
+            push_localized_digits(out, plain, fmt);
+        });
     });
-    with_sign(body, value < 0.0, fmt)
+}
+
+/// Run `f` with an empty thread-local scratch buffer, so intermediate digit
+/// strings on the paint path do not allocate per cell.
+fn with_scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            f(&mut buf)
+        }
+        // Re-entered (cannot happen today); fall back to a fresh buffer.
+        Err(_) => f(&mut String::new()),
+    })
+}
+
+/// Magnitudes from here up have integer digits that `{:.N}` would print
+/// from the binary expansion rather than the value the source meant: `1e23`
+/// prints as `99999999999999991611392`.
+const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+/// `abs` (non-negative) as plain digits with exactly `decimals` fraction
+/// digits. Below 2^53 this is the standard fixed formatting; above it the
+/// shortest round-trip digits are rounded instead, so a large `f64` paints as
+/// the decimal it was parsed from (`12345678901234500000`, not
+/// `12345678901234499584`).
+fn plain_fixed_into(out: &mut String, abs: f64, decimals: usize) {
+    if abs.is_finite() && abs >= F64_EXACT_INT_LIMIT {
+        // `Display` for f64 is the shortest round-trip form, never exponential.
+        if let Some(exact) = ExactDecimal::parse(&abs.to_string()) {
+            out.push_str(&exact.rounded_magnitude(decimals));
+            return;
+        }
+    }
+    let _ = write!(out, "{abs:.decimals$}");
 }
 
 /// Format a [`CellValue::ExactDecimal`] against a [`NumberFormat`] from its
@@ -131,36 +237,54 @@ pub fn format_exact_decimal(value: &ExactDecimal, fmt: &NumberFormat) -> String 
         .and_then(|metric| metric_body(abs, metric, fmt));
     let body =
         reduced.unwrap_or_else(|| localize_digits(&value.rounded_magnitude(fmt.decimals), fmt));
-    with_sign(body, value.is_negative(), fmt)
+    let mut out = String::with_capacity(body.len() + 2);
+    write_signed(&mut out, value.is_negative(), fmt, |out| {
+        out.push_str(&body)
+    });
+    out
 }
 
-fn with_sign(body: String, negative: bool, fmt: &NumberFormat) -> String {
+/// Write `body` (via `write_body`) with the format's negative-sign channel.
+fn write_signed(
+    out: &mut String,
+    negative: bool,
+    fmt: &NumberFormat,
+    write_body: impl FnOnce(&mut String),
+) {
     if !negative {
-        body
+        write_body(out);
     } else if fmt.negative_parentheses {
-        format!("({body})")
+        out.push('(');
+        write_body(out);
+        out.push(')');
     } else {
-        format!("-{body}")
+        out.push('-');
+        write_body(out);
     }
 }
 
 /// Re-spell a plain `1234567.89` digit string with the format's grouping and
 /// decimal characters.
 fn localize_digits(plain: &str, fmt: &NumberFormat) -> String {
+    let mut out = String::with_capacity(plain.len() + plain.len() / 3);
+    push_localized_digits(&mut out, plain, fmt);
+    out
+}
+
+fn push_localized_digits(out: &mut String, plain: &str, fmt: &NumberFormat) {
     let (int_part, frac_part) = match plain.split_once('.') {
         Some((i, d)) => (i, Some(d)),
         None => (plain, None),
     };
-    let mut out = if fmt.thousands_separator {
-        group_digits(int_part, fmt.thousands_char)
+    if fmt.thousands_separator {
+        push_grouped(out, int_part, fmt.thousands_char);
     } else {
-        int_part.to_owned()
-    };
+        out.push_str(int_part);
+    }
     if let Some(frac) = frac_part {
         out.push(fmt.decimal_char);
         out.push_str(frac);
     }
-    out
 }
 
 /// The unsigned body of a metric-reduced magnitude (`1.50K`), or `None`
@@ -203,16 +327,15 @@ fn metric_body(abs: f64, metric: &MetricReduction, fmt: &NumberFormat) -> Option
     }
 }
 
-fn group_digits(int_part: &str, sep: char) -> String {
+fn push_grouped(out: &mut String, int_part: &str, sep: char) {
     let len = int_part.chars().count();
-    let mut result = String::with_capacity(int_part.len() + len / 3);
+    out.reserve(int_part.len() + len / 3);
     for (i, c) in int_part.chars().enumerate() {
         if i > 0 && (len - i).is_multiple_of(3) {
-            result.push(sep);
+            out.push(sep);
         }
-        result.push(c);
+        out.push(c);
     }
-    result
 }
 
 /// Format a Unix timestamp (seconds). When `fmt.relative` is set, the result
@@ -220,42 +343,94 @@ fn group_digits(int_part: &str, sep: char) -> String {
 /// use [`format_date_at`] to inject a frozen clock for tests.
 #[must_use]
 pub fn format_date(ts: i64, fmt: &DateFormat) -> String {
-    let now = current_unix_seconds();
-    format_date_at(ts, now, fmt)
+    let mut out = String::new();
+    write_date(&mut out, ts, fmt);
+    out
+}
+
+fn write_date(out: &mut String, ts: i64, fmt: &DateFormat) {
+    let adjusted_ts = ts.saturating_add(i64::from(fmt.timezone_offset_minutes) * 60);
+    if let Some(relative) = &fmt.relative {
+        // Only relative dates need the clock.
+        let adjusted_now =
+            current_unix_seconds().saturating_add(i64::from(fmt.timezone_offset_minutes) * 60);
+        out.push_str(&format_relative_date(adjusted_ts, adjusted_now, relative));
+    } else {
+        write_date_pattern(out, adjusted_ts, &fmt.format);
+    }
 }
 
 /// Same as [`format_date`] but with an explicit `now` timestamp so tests can
 /// pin the relative-date output to a known clock.
 #[must_use]
 pub fn format_date_at(ts: i64, now: i64, fmt: &DateFormat) -> String {
-    let adjusted_ts = ts + i64::from(fmt.timezone_offset_minutes) * 60;
+    let offset = i64::from(fmt.timezone_offset_minutes) * 60;
+    let adjusted_ts = ts.saturating_add(offset);
     if let Some(relative) = &fmt.relative {
-        let adjusted_now = now + i64::from(fmt.timezone_offset_minutes) * 60;
-        return format_relative_date(adjusted_ts, adjusted_now, relative);
+        return format_relative_date(adjusted_ts, now.saturating_add(offset), relative);
     }
-    format_date_str(adjusted_ts, &fmt.format)
+    let mut out = String::new();
+    write_date_pattern(&mut out, adjusted_ts, &fmt.format);
+    out
 }
 
 fn current_unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn format_date_str(ts: i64, format: &str) -> String {
+/// Expand a strftime-style pattern in one pass. Supported: `%Y %y %m %d %H
+/// %M %S %B %b %A %a`, and `%%` for a literal percent sign. Anything else is
+/// copied through unchanged. Substituted text is never re-scanned, so a
+/// localized month name containing `%` cannot be expanded again.
+fn write_date_pattern(out: &mut String, ts: i64, format: &str) {
     let (year, month, day, hour, min, sec) = timestamp_to_components(ts);
-    format
-        .replace("%Y", &format!("{year:04}"))
-        .replace("%m", &format!("{month:02}"))
-        .replace("%d", &format!("{day:02}"))
-        .replace("%H", &format!("{hour:02}"))
-        .replace("%M", &format!("{min:02}"))
-        .replace("%S", &format!("{sec:02}"))
-        .replace("%y", &format!("{:02}", year.rem_euclid(100)))
-        .replace("%B", &month_name(month, false))
-        .replace("%b", &month_name(month, true))
-        .replace("%A", &day_name(ts, false))
-        .replace("%a", &day_name(ts, true))
+    let mut rest = format;
+    while let Some(pos) = rest.find('%') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let mut chars = after.chars();
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            rest = after;
+            break;
+        };
+        match spec {
+            'Y' => {
+                let _ = write!(out, "{year:04}");
+            }
+            'y' => {
+                let _ = write!(out, "{:02}", year.rem_euclid(100));
+            }
+            'm' => {
+                let _ = write!(out, "{month:02}");
+            }
+            'd' => {
+                let _ = write!(out, "{day:02}");
+            }
+            'H' => {
+                let _ = write!(out, "{hour:02}");
+            }
+            'M' => {
+                let _ = write!(out, "{min:02}");
+            }
+            'S' => {
+                let _ = write!(out, "{sec:02}");
+            }
+            'B' => out.push_str(&month_name(month, false)),
+            'b' => out.push_str(&month_name(month, true)),
+            'A' => out.push_str(&day_name(ts, false)),
+            'a' => out.push_str(&day_name(ts, true)),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+        rest = chars.as_str();
+    }
+    out.push_str(rest);
 }
 
 #[must_use]
@@ -339,71 +514,97 @@ fn unit_name(unit: &RelativeUnit, count: u64) -> String {
     crate::localization::text(&format!("datatable.format.relative.{stem}_{number}"))
 }
 
-fn format_boolean(b: bool, fmt: &crate::config::BooleanFormat) -> String {
+fn write_boolean(out: &mut String, b: bool, fmt: &crate::config::BooleanFormat) {
+    // The stock texts follow the active locale; custom texts are verbatim.
     if b {
         if fmt.true_text == "true" {
-            crate::localization::text("datatable.format.boolean.true")
+            out.push_str(&crate::localization::text("datatable.format.boolean.true"));
         } else {
-            fmt.true_text.clone()
+            out.push_str(&fmt.true_text);
         }
     } else if fmt.false_text == "false" {
-        crate::localization::text("datatable.format.boolean.false")
+        out.push_str(&crate::localization::text("datatable.format.boolean.false"));
     } else {
-        fmt.false_text.clone()
+        out.push_str(&fmt.false_text);
     }
 }
 
 /// Format text according to a [`StringFormat`]: case, length, truncation.
 #[must_use]
 pub fn format_string(s: &str, fmt: &StringFormat) -> String {
-    let cased = match fmt.case {
-        TextCase::Upper => s.to_uppercase(),
-        TextCase::Lower => s.to_lowercase(),
-        TextCase::Title => title_case(s),
-        TextCase::None => s.to_owned(),
+    let mut out = String::with_capacity(s.len());
+    write_string(&mut out, s, fmt);
+    out
+}
+
+fn write_string(out: &mut String, s: &str, fmt: &StringFormat) {
+    let cased: Cow<'_, str> = match fmt.case {
+        TextCase::Upper => Cow::Owned(s.to_uppercase()),
+        TextCase::Lower => Cow::Owned(s.to_lowercase()),
+        TextCase::Title => Cow::Owned(title_case(s)),
+        TextCase::None => Cow::Borrowed(s),
     };
     match fmt.max_length {
-        Some(max) if cased.chars().count() > max => truncate_chars(&cased, max, fmt.truncation),
-        _ => cased,
+        // `Wrap` never shortens the text: the cell clips what does not fit,
+        // and copy/export keep every character.
+        Some(max) if fmt.truncation != TruncationBehavior::Wrap => {
+            push_truncated(out, &cased, max, fmt.truncation);
+        }
+        _ => out.push_str(&cased),
     }
 }
 
-fn truncate_chars(s: &str, max: usize, mode: TruncationBehavior) -> String {
-    let truncated: String = s.chars().take(max).collect();
+fn push_truncated(out: &mut String, s: &str, max: usize, mode: TruncationBehavior) {
+    // Byte index of the char boundary after `n` chars, if the text is longer.
+    let cut_at = |n: usize| s.char_indices().nth(n).map(|(i, _)| i);
+    let Some(limit) = cut_at(max) else {
+        out.push_str(s);
+        return;
+    };
     match mode {
         TruncationBehavior::Ellipsis if max >= 3 => {
-            let mut t: String = s.chars().take(max - 3).collect();
-            t.push_str("...");
-            t
+            out.push_str(&s[..cut_at(max - 3).unwrap_or(limit)]);
+            out.push_str("...");
         }
-        TruncationBehavior::Ellipsis => truncated,
-        TruncationBehavior::CutOff | TruncationBehavior::Wrap => truncated,
+        _ => out.push_str(&s[..limit]),
     }
 }
 
+/// Upper-case the first letter of every word, keeping the original
+/// whitespace (runs of spaces, tabs, line breaks) intact.
 fn title_case(s: &str) -> String {
-    s.split_whitespace()
-        .map(|w| {
-            let mut c = w.chars();
-            match c.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    let mut at_word_start = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            out.push(c);
+            at_word_start = true;
+        } else if at_word_start {
+            out.extend(c.to_uppercase());
+            at_word_start = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
-fn apply_replacements(s: &str, rules: &[ReplacementRule]) -> String {
-    let mut result = s.to_owned();
+fn apply_replacements<'a>(s: &'a str, rules: &[ReplacementRule]) -> Cow<'a, str> {
+    let mut result = Cow::Borrowed(s);
     for rule in rules {
-        result = result.replace(&rule.find, &rule.replace);
+        if !rule.find.is_empty() && result.contains(rule.find.as_str()) {
+            result = Cow::Owned(result.replace(&rule.find, &rule.replace));
+        }
     }
     result
 }
 
+/// Days either side of the epoch beyond which years no longer fit `i32`
+/// (about ±1.9 billion years); timestamps past it clamp to the limit.
+const MAX_ABS_DAYS: i64 = 700_000_000_000;
+
 fn timestamp_to_components(ts: i64) -> (i32, u32, u32, u32, u32, u32) {
-    let days = ts.div_euclid(86_400);
+    let days = ts.div_euclid(86_400).clamp(-MAX_ABS_DAYS, MAX_ABS_DAYS);
     let secs = ts.rem_euclid(86_400) as u32;
     let hour = secs / 3600;
     let min = (secs % 3600) / 60;
@@ -417,12 +618,13 @@ fn days_to_ymd(days: i64) -> (i32, u32, u32) {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i32 + (era as i32) * 400;
+    let y = i64::from(yoe) + era * 400;
+    let y = i32::try_from(y).unwrap_or(if y < 0 { i32::MIN } else { i32::MAX });
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let year = if m <= 2 { y.saturating_add(1) } else { y };
     (year, m, d)
 }
 
@@ -486,7 +688,7 @@ pub fn alignment_for(fmt: &ResolvedColumnFormat) -> TextAlignment {
 }
 
 /// Paint-only FK label shaping. Copy, sort, and filter continue to use
-/// [`format_cell`] / [`GridState::cell_text`] on the raw formatted value.
+/// [`format_cell`] on the raw value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueLabelPaint {
     pub primary: String,
@@ -525,11 +727,11 @@ pub fn value_label_paint(raw: &str, fmt: &ResolvedColumnFormat) -> ValueLabelPai
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::config::{BooleanFormat, MetricLabel, StringFormat};
     use crate::data::{Column, ColumnKind};
-    use std::cell::Cell;
 
     fn plain_resolved(kind: ColumnKind) -> ResolvedColumnFormat {
         ResolvedColumnFormat {
@@ -875,7 +1077,8 @@ mod tests {
         let cases = [
             (TruncationBehavior::Ellipsis, "ab..."),
             (TruncationBehavior::CutOff, "abcde"),
-            (TruncationBehavior::Wrap, "abcde"),
+            // Wrap never shortens: the cell clips, copy/export keep it all.
+            (TruncationBehavior::Wrap, "abcdefgh"),
         ];
         for (mode, expected) in cases {
             let fmt = StringFormat {
@@ -908,7 +1111,24 @@ mod tests {
 
     #[test]
     fn format_relative_date_with_frozen_clock() {
-        thread_local!(static NOW: Cell<i64> = const { Cell::new(0) });
+        // `format_date_at` takes the clock as a parameter, so relative dates
+        // are deterministic: the same timestamp reads differently only as
+        // `now` moves. The timezone offset shifts both sides equally.
+        let fmt = DateFormat {
+            relative: Some(RelativeDateFormat {
+                units: vec![RelativeUnit::Hour, RelativeUnit::Minute],
+                max_components: 2,
+            }),
+            timezone_offset_minutes: 300,
+            ..DateFormat::default()
+        };
+        let ts = 1_700_000_000;
+        assert_eq!(
+            format_date_at(ts, ts + 90 * 60, &fmt),
+            "1 hour and 30 minutes ago"
+        );
+        assert_eq!(format_date_at(ts, ts - 5 * 60, &fmt), "in 5 minutes");
+        assert_eq!(format_date_at(ts, ts, &fmt), "now");
     }
 
     #[test]
@@ -1068,5 +1288,96 @@ mod tests {
             format_cell(&wide, &plain_resolved(ColumnKind::None)).0,
             "-12345678901234567890123.455"
         );
+    }
+
+    #[test]
+    fn large_f64_formats_from_its_shortest_digits() {
+        let fmt = NumberFormat {
+            decimals: 0,
+            thousands_separator: false,
+            ..NumberFormat::default()
+        };
+        assert_eq!(format_number(1e23, &fmt), "100000000000000000000000");
+        assert_eq!(
+            format_number(12_345_678_901_234_500_000.0, &fmt),
+            "12345678901234500000"
+        );
+        let two = NumberFormat {
+            decimals: 2,
+            ..NumberFormat::default()
+        };
+        assert_eq!(
+            format_number(-1e23, &two),
+            "-100,000,000,000,000,000,000,000.00"
+        );
+        // Below 2^53 the usual fixed formatting is unchanged.
+        assert_eq!(format_number(1234.5, &two), "1,234.50");
+        let cell = CellValue::from_decimal_text("12345678901234500000").expect("decimal");
+        let mut fmt = plain_resolved(ColumnKind::Decimal);
+        fmt.number = NumberFormat {
+            decimals: 0,
+            thousands_separator: false,
+            ..NumberFormat::default()
+        };
+        assert_eq!(format_cell(&cell, &fmt).0, "12345678901234500000");
+    }
+
+    #[test]
+    fn date_pattern_supports_percent_escape_and_is_single_pass() {
+        let fmt = DateFormat {
+            format: "%%Y=%Y 100%% %q".into(),
+            ..DateFormat::default()
+        };
+        assert_eq!(format_date_at(0, 0, &fmt), "%Y=1970 100% %q");
+        let trailing = DateFormat {
+            format: "%Y%".into(),
+            ..DateFormat::default()
+        };
+        assert_eq!(format_date_at(0, 0, &trailing), "1970%");
+    }
+
+    #[test]
+    fn extreme_timestamps_and_offsets_do_not_overflow() {
+        let fmt = DateFormat {
+            timezone_offset_minutes: i32::MAX,
+            ..DateFormat::default()
+        };
+        for ts in [i64::MIN, i64::MAX, 0] {
+            let _ = format_date_at(ts, ts, &fmt);
+            let _ = format_date_at(ts, 0, &DateFormat::default());
+        }
+    }
+
+    #[test]
+    fn title_case_keeps_whitespace() {
+        let fmt = StringFormat {
+            case: TextCase::Title,
+            ..StringFormat::default()
+        };
+        assert_eq!(
+            format_string("hello  big\tworld", &fmt),
+            "Hello  Big\tWorld"
+        );
+    }
+
+    #[test]
+    fn empty_replacement_find_is_ignored() {
+        let mut fmt = plain_resolved(ColumnKind::Text);
+        fmt.replacements = vec![ReplacementRule {
+            find: String::new(),
+            replace: "x".into(),
+        }];
+        assert_eq!(format_cell(&CellValue::Text("ab".into()), &fmt).0, "ab");
+    }
+
+    #[test]
+    fn format_cell_into_reuses_and_clears_the_buffer() {
+        let fmt = plain_resolved(ColumnKind::Integer);
+        let mut buf = String::from("stale text");
+        let negative = format_cell_into(&CellValue::Integer(-1_234), &fmt, &mut buf);
+        assert!(negative);
+        assert_eq!(buf, "-1,234.00");
+        format_cell_into(&CellValue::None, &fmt, &mut buf);
+        assert_eq!(buf, "");
     }
 }

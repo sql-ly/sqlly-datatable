@@ -8,11 +8,11 @@ use crate::chart::sidebar::ChartSidebar;
 use crate::chart::state::{ChartSaveConfigHandler, ChartState};
 use crate::chart::widget::{ChartCanvas, DEFAULT_CHART_SIDEBAR_WIDTH};
 use crate::config::GridConfig;
-use crate::data::GridData;
+use crate::data::{CellValue, Column, GridData};
 use crate::filter::{ColumnFilter, FilterPredicate};
 use crate::grid::chrome::{GridChrome, SidebarMode};
 use crate::grid::context_menu::{ContextMenuProvider, ContextMenuProviderHandle};
-use crate::grid::paint::{paint_grid, paint_status_bar, PaintData, StatusBarData};
+use crate::grid::paint::{build_grid_frame, paint_status_bar, GridFrame, StatusBarData};
 use crate::grid::selection::Selection;
 use crate::grid::state::state_inner;
 use crate::grid::state::{FilterInput, GridState, EDGE_SCROLL_TICK_MS};
@@ -39,6 +39,19 @@ use gpui_component::resizable::{h_resizable, resizable_panel, ResizableState};
 use gpui_component::{Icon, IconName};
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// The grid's rows as shared with the pivot and chart tabs.
+type SharedRows = Arc<Vec<Vec<CellValue>>>;
+
+mod builder;
+mod overlays;
+
+pub use builder::SqllyDataTableBuilder;
+use builder::{build_chart_parts, build_pivot_parts};
+use overlays::{
+    render_busy_overlay, render_context_menu_overlay, render_filter_panel_overlay,
+    render_header_tooltip_overlay,
+};
 
 /// Draw order for the context-menu overlay. Deliberately far above any
 /// ordinary application UI so the menu — and, crucially, its event hitbox —
@@ -497,7 +510,7 @@ impl SqllyDataTable {
             if self.pivot.is_none() || self.pivot_locked {
                 return;
             }
-            self.sync_pivot_source(cx);
+            self.sync_pivot_source_with(true, cx);
         }
         if tab == GridTab::Chart {
             if self.chart.is_none() || self.chart_locked {
@@ -592,6 +605,12 @@ impl SqllyDataTable {
     /// before reading the pivot of a grid whose Pivot tab may never have
     /// been shown (an export, for one).
     pub fn sync_pivot_source(&self, cx: &mut App) {
+        self.sync_pivot_source_with(false, cx);
+    }
+
+    /// [`Self::sync_pivot_source`]; `background` lets a large source pivot
+    /// off the UI thread (used while the Pivot tab is on screen).
+    fn sync_pivot_source_with(&self, background: bool, cx: &mut App) {
         let Some(parts) = &self.pivot else {
             return;
         };
@@ -599,16 +618,37 @@ impl SqllyDataTable {
         if self.row_source.is_some() {
             return;
         }
-        let (columns, rows) = {
-            let s = self.state.read(cx);
-            (s.data.columns.clone(), Arc::clone(&s.data_rows))
+        let current = Arc::clone(&parts.state.read(cx).source_rows);
+        let Some((columns, rows)) = self.current_rows_snapshot(&current, cx) else {
+            return;
         };
         parts.state.update(cx, |ps, cx| {
             if ps.source_differs(&rows) {
-                ps.set_source(columns, rows);
+                if background {
+                    ps.set_source_in_background(columns, rows);
+                } else {
+                    ps.set_source(columns, rows);
+                }
                 cx.notify();
             }
         });
+    }
+
+    /// The grid's columns and shared row snapshot, or `None` when `current`
+    /// (what a tab already holds) is still up to date — the common case,
+    /// answered without touching the rows.
+    fn current_rows_snapshot(
+        &self,
+        current: &SharedRows,
+        cx: &mut App,
+    ) -> Option<(Vec<Column>, SharedRows)> {
+        if !self.state.read(cx).rows_snapshot_differs(current) {
+            return None;
+        }
+        Some(
+            self.state
+                .update(cx, |s, _| (s.data.columns.clone(), s.rows_snapshot())),
+        )
     }
 
     /// Give the pivot and chart tabs the complete result behind a windowed
@@ -634,10 +674,9 @@ impl SqllyDataTable {
         self.row_source = source;
         self.push_row_source_into_tabs(cx);
         if returning {
-            let (columns, rows) = {
-                let s = self.state.read(cx);
-                (s.data.columns.clone(), Arc::clone(&s.data_rows))
-            };
+            let (columns, rows) = self
+                .state
+                .update(cx, |s, _| (s.data.columns.clone(), s.rows_snapshot()));
             if let Some(parts) = &self.pivot {
                 let (columns, rows) = (columns.clone(), Arc::clone(&rows));
                 parts.state.update(cx, |ps, cx| {
@@ -883,13 +922,15 @@ impl SqllyDataTable {
         if self.row_source.is_some() {
             return;
         }
-        let (columns, rows) = {
-            let s = self.state.read(cx);
-            (s.data.columns.clone(), Arc::clone(&s.data_rows))
+        let current = Arc::clone(&parts.state.read(cx).source_rows);
+        let Some((columns, rows)) = self.current_rows_snapshot(&current, cx) else {
+            return;
         };
+        // Runs while the chart is on screen (tab switch, render): a large
+        // source extracts in the background rather than stalling the UI.
         parts.state.update(cx, |cs, cx| {
             if cs.source_differs(&rows) {
-                cs.set_source(columns, rows);
+                cs.set_source_in_background(columns, rows);
                 cx.notify();
             }
         });
@@ -927,7 +968,7 @@ impl SqllyDataTable {
         self.ensure_active_tab_offered();
         if self.active_tab != before {
             match self.active_tab {
-                GridTab::Pivot => self.sync_pivot_source(cx),
+                GridTab::Pivot => self.sync_pivot_source_with(true, cx),
                 GridTab::Chart => self.sync_chart_source(cx),
                 GridTab::Grid => {}
             }
@@ -1113,501 +1154,6 @@ fn normalize_tabs(tabs: &[GridTab]) -> Vec<GridTab> {
         .collect()
 }
 
-/// Create the chart entities over the grid's current data snapshot.
-fn build_chart_parts(
-    grid_state: &Entity<GridState>,
-    config: ChartConfig,
-    save_config_handler: Option<ChartSaveConfigHandler>,
-    cx: &mut App,
-) -> ChartParts {
-    let (columns, rows, theme, animations, font_size) = {
-        let s = grid_state.read(cx);
-        (
-            s.data.columns.clone(),
-            Arc::clone(&s.data_rows),
-            s.theme.clone(),
-            s.config.animations,
-            s.font_size,
-        )
-    };
-    let focus = cx.focus_handle();
-    let state = cx.new(|_| {
-        let mut cs = ChartState::new(columns, rows, config, theme, animations, font_size, focus);
-        cs.save_config_handler = save_config_handler;
-        cs
-    });
-    let canvas = cx.new(|_| ChartCanvas::new(state.clone()));
-    let sidebar = cx.new(|_| ChartSidebar::new(state.clone()));
-    ChartParts {
-        state,
-        canvas,
-        sidebar,
-    }
-}
-
-/// Create the pivot entities over the grid's current data snapshot.
-fn build_pivot_parts(
-    grid_state: &Entity<GridState>,
-    config: PivotConfig,
-    menu_provider: Option<PivotContextMenuProviderHandle>,
-    save_config_handler: Option<PivotSaveConfigHandler>,
-    row_height: f32,
-    column_width: f32,
-    cx: &mut App,
-) -> PivotParts {
-    let (columns, rows, formats, key_bindings, theme, animations) = {
-        let s = grid_state.read(cx);
-        (
-            s.data.columns.clone(),
-            Arc::clone(&s.data_rows),
-            s.resolved_formats.as_ref().clone(),
-            s.config.key_bindings.clone(),
-            s.theme.clone(),
-            s.config.animations,
-        )
-    };
-    let focus = cx.focus_handle();
-    let state = cx.new(|_| {
-        let mut ps = PivotState::new(columns, rows, formats, config, key_bindings, focus);
-        ps.theme = theme;
-        ps.animations = animations;
-        ps.context_menu_provider = menu_provider;
-        ps.save_config_handler = save_config_handler;
-        ps.set_row_height(row_height);
-        ps.set_column_width(column_width);
-        ps
-    });
-    let grid = cx.new(|_| PivotGrid::new(state.clone()));
-    let sidebar = cx.new(|_| PivotSidebar::new(state.clone()));
-    PivotParts {
-        state,
-        grid,
-        sidebar,
-    }
-}
-
-/// Builder for `SqllyDataTable`.
-pub struct SqllyDataTableBuilder {
-    data: GridData,
-    config: GridConfig,
-    context_menu_provider: Option<ContextMenuProviderHandle>,
-    row_actions: Option<RowActionsHandle>,
-    context_menu_visibility: Option<ContextMenuVisibilityHandler>,
-    theme: Option<GridTheme>,
-    theme_family: Option<GridThemePair>,
-    debug_bar: bool,
-    grouped_column: Option<usize>,
-    pivot: Option<PivotConfig>,
-    pivot_context_menu_provider: Option<PivotContextMenuProviderHandle>,
-    pivot_save_config_handler: Option<PivotSaveConfigHandler>,
-    chart: Option<ChartConfig>,
-    chart_save_config_handler: Option<ChartSaveConfigHandler>,
-    chart_sidebar_position: PivotSidebarPosition,
-    chart_sidebar_mode: SidebarMode,
-    chart_sidebar_width: f32,
-    pivot_sidebar_position: PivotSidebarPosition,
-    pivot_sidebar_mode: SidebarMode,
-    pivot_sidebar_width: f32,
-    pivot_row_height: f32,
-    pivot_column_width: f32,
-    frozen_columns: usize,
-    available_tabs: Option<Vec<GridTab>>,
-    tab_bar_visible: bool,
-    tab_switching: bool,
-    chrome: GridChrome,
-}
-
-impl SqllyDataTableBuilder {
-    /// Override the entire [`GridConfig`].
-    #[must_use]
-    pub fn config(mut self, config: GridConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Override the [`GridTheme`]. Supplying an explicit theme opts out of the
-    /// automatic OS light/dark following; the grid uses exactly this theme.
-    #[must_use]
-    pub fn theme(mut self, theme: GridTheme) -> Self {
-        self.theme = Some(theme);
-        self
-    }
-
-    /// Choose the light/dark theme family used while following the OS window
-    /// appearance (default: [`GridThemePair::neutral`]). Unlike
-    /// [`SqllyDataTableBuilder::theme`], this keeps automatic light/dark
-    /// following — the pair's matching variant is applied whenever the
-    /// system appearance changes. Ignored when an explicit theme override is
-    /// also supplied.
-    #[must_use]
-    pub fn theme_family(mut self, family: GridThemePair) -> Self {
-        self.theme_family = Some(family);
-        self
-    }
-
-    /// Register a custom right-click menu provider. When registered, the
-    /// provider fully controls the right-click menu for all targets (cells,
-    /// row headers, column headers). The built-in column-header menu is
-    /// suppressed; use
-    /// [`crate::grid::context_menu::ContextMenuItem::standard_column_header_items`]
-    /// to compose built-in actions.
-    #[must_use]
-    pub fn context_menu_provider(mut self, provider: impl ContextMenuProvider + 'static) -> Self {
-        self.context_menu_provider = Some(ContextMenuProviderHandle::new(provider));
-        self
-    }
-
-    /// Add always-visible per-row action icons to the left row-number gutter.
-    ///
-    /// When registered, the grid widens the gutter and paints a small vector
-    /// "View" (eye) icon on the left of every data row — plus an "Edit"
-    /// (pencil) icon when `edit_enabled` is `true`. The row number stays
-    /// right-aligned as before. A left-click on an icon does NOT select the
-    /// row; it invokes `handler` with the tapped [`RowAction`] and the
-    /// **source row index** (post sort/filter/grouping — the same index a
-    /// row-header right-click reports via
-    /// [`crate::grid::ContextMenuTarget::RowHeader`]), so the host can look the
-    /// row up in its own data model regardless of the current display order.
-    ///
-    /// The icons are painted as platform-safe vector paths (not font/emoji
-    /// glyphs) so they render identically on every backend, including the web
-    /// build, which embeds no emoji font.
-    ///
-    /// If this is never called the gutter is unchanged: no icons, just the row
-    /// number as today.
-    #[must_use]
-    pub fn row_actions(
-        mut self,
-        edit_enabled: bool,
-        handler: impl Fn(RowAction, usize, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.row_actions = Some(RowActionsHandle {
-            edit_enabled,
-            handler: Rc::new(handler),
-        });
-        self
-    }
-
-    /// Be told when the grid's right-click menu opens and closes.
-    ///
-    /// `handler(true, cx)` fires on the frame the menu appears, `handler(false,
-    /// cx)` on the frame it goes away — however it was dismissed. Hosts use it
-    /// to stand down hover UI of their own (tooltips, hover cards) that would
-    /// otherwise paint on top of the menu.
-    #[must_use]
-    pub fn context_menu_visibility(mut self, handler: impl Fn(bool, &mut App) + 'static) -> Self {
-        self.context_menu_visibility = Some(ContextMenuVisibilityHandler(Rc::new(handler)));
-        self
-    }
-
-    /// Enable or disable the debug status bar. When enabled, a bar is painted
-    /// at the bottom of the grid showing click position, scroll offset, and
-    /// hovered cell coordinates. Off by default.
-    #[must_use]
-    pub fn debug_bar(mut self, enabled: bool) -> Self {
-        self.debug_bar = enabled;
-        self
-    }
-
-    /// Group the initial flat-grid rows into expandable sections using the
-    /// formatted values in `column`. Invalid indices are ignored at build time.
-    #[must_use]
-    pub fn group_by_column(mut self, column: usize) -> Self {
-        self.grouped_column = Some(column);
-        self
-    }
-
-    /// Pin the first `n` display columns so they stay in view while the rest
-    /// scroll horizontally. Clamped to the column count at build time.
-    #[must_use]
-    pub fn frozen_columns(mut self, n: usize) -> Self {
-        self.frozen_columns = n;
-        self
-    }
-
-    /// Enable the pivot tab, preconfigured with `config`. The widget renders
-    /// a "Grid" / "Pivot" tab bar; the pivot tab shows resizable accordion
-    /// controls next to the pivot grid. Pass
-    /// [`PivotConfig::default()`] for an unconfigured pivot the user builds
-    /// interactively.
-    #[must_use]
-    pub fn pivot(mut self, config: PivotConfig) -> Self {
-        self.pivot = Some(config);
-        self
-    }
-
-    /// Place the pivot control panel on the left or right side of the grid.
-    #[must_use]
-    pub fn pivot_sidebar_position(mut self, position: PivotSidebarPosition) -> Self {
-        self.pivot_sidebar_position = position;
-        self
-    }
-
-    /// Build the pivot control panel initially collapsed. Same as
-    /// [`Self::pivot_sidebar_mode`] with [`SidebarMode::Collapsed`]
-    /// (`true`) or [`SidebarMode::Expanded`] (`false`); the later call wins.
-    #[must_use]
-    pub fn pivot_sidebar_collapsed(mut self, collapsed: bool) -> Self {
-        self.pivot_sidebar_mode = SidebarMode::from_collapsed(collapsed);
-        self
-    }
-
-    /// Show the pivot control panel expanded (the default), collapsed into
-    /// its rail, or not at all ([`SidebarMode::Hidden`]: the pivot grid
-    /// takes the full width and the user cannot open the panel).
-    #[must_use]
-    pub fn pivot_sidebar_mode(mut self, mode: SidebarMode) -> Self {
-        self.pivot_sidebar_mode = mode;
-        self
-    }
-
-    /// Set the initial width of the expanded pivot control panel.
-    #[must_use]
-    pub fn pivot_sidebar_width(mut self, width: f32) -> Self {
-        self.pivot_sidebar_width = width.clamp(MIN_PIVOT_SIDEBAR_WIDTH, MAX_PIVOT_SIDEBAR_WIDTH);
-        self
-    }
-
-    /// Set the initial height of every row in the pivot view.
-    #[must_use]
-    pub fn pivot_row_height(mut self, height: f32) -> Self {
-        if height.is_finite() {
-            self.pivot_row_height = height.max(crate::pivot::state::MIN_PIVOT_ROW_HEIGHT);
-        }
-        self
-    }
-
-    /// Set the initial width of every value column in the pivot view.
-    #[must_use]
-    pub fn pivot_column_width(mut self, width: f32) -> Self {
-        if width.is_finite() {
-            self.pivot_column_width = width.max(crate::pivot::state::MIN_PIVOT_COLUMN_WIDTH);
-        }
-        self
-    }
-
-    /// Register a custom right-click menu provider for the pivot view. When
-    /// registered, the provider fully controls the pivot's context menu (the
-    /// built-in `pivot.*` action ids remain handled by the pivot; compose
-    /// them via [`crate::pivot::PivotMenuItem::standard_items`]). Only takes
-    /// effect together with [`SqllyDataTableBuilder::pivot`].
-    #[must_use]
-    pub fn pivot_context_menu_provider(
-        mut self,
-        provider: impl PivotContextMenuProvider + 'static,
-    ) -> Self {
-        self.pivot_context_menu_provider = Some(PivotContextMenuProviderHandle::new(provider));
-        self
-    }
-
-    /// Register a save-configuration action for the pivot view. While
-    /// registered, the pivot controls sidebar shows a save button next to
-    /// the Layout section that invokes `handler` with the live
-    /// [`PivotConfig`] (persist it and pass it back to
-    /// [`SqllyDataTableBuilder::pivot`] on the next launch). Without a
-    /// handler the button is not rendered. Only takes effect together with
-    /// [`SqllyDataTableBuilder::pivot`].
-    #[must_use]
-    pub fn pivot_save_config(mut self, handler: impl Fn(&PivotConfig, &mut App) + 'static) -> Self {
-        self.pivot_save_config_handler = Some(std::rc::Rc::new(handler));
-        self
-    }
-
-    /// Enable the chart tab, preconfigured with `config`. The widget renders
-    /// a "Chart" tab beside Grid/Pivot; the tab shows resizable accordion
-    /// controls next to the canvas plot. Pass [`ChartConfig::default()`] for
-    /// an auto-detected bar chart.
-    #[must_use]
-    pub fn chart(mut self, config: ChartConfig) -> Self {
-        self.chart = Some(config);
-        self
-    }
-
-    /// Place the chart control panel on the left or right side of the plot.
-    #[must_use]
-    pub fn chart_sidebar_position(mut self, position: PivotSidebarPosition) -> Self {
-        self.chart_sidebar_position = position;
-        self
-    }
-
-    /// Build the chart control panel initially collapsed. Same as
-    /// [`Self::chart_sidebar_mode`] with [`SidebarMode::Collapsed`]
-    /// (`true`) or [`SidebarMode::Expanded`] (`false`); the later call wins.
-    #[must_use]
-    pub fn chart_sidebar_collapsed(mut self, collapsed: bool) -> Self {
-        self.chart_sidebar_mode = SidebarMode::from_collapsed(collapsed);
-        self
-    }
-
-    /// Show the chart control panel expanded (the default), collapsed into
-    /// its rail, or not at all ([`SidebarMode::Hidden`]: the plot takes the
-    /// full width and the user cannot open the panel).
-    #[must_use]
-    pub fn chart_sidebar_mode(mut self, mode: SidebarMode) -> Self {
-        self.chart_sidebar_mode = mode;
-        self
-    }
-
-    /// Offer only the listed views (see
-    /// [`SqllyDataTable::set_available_tabs`]). A listed Pivot or Chart
-    /// still needs [`Self::pivot`] or [`Self::chart`]. Without this call
-    /// every configured view is offered. The widget opens on the first
-    /// offered view in Grid, Pivot, Chart order, so `&[GridTab::Chart]`
-    /// opens straight onto the chart.
-    #[must_use]
-    pub fn available_tabs(mut self, tabs: &[GridTab]) -> Self {
-        self.available_tabs = Some(normalize_tabs(tabs));
-        self
-    }
-
-    /// Draw the tab bar (`true`, the default) or leave it out so the active
-    /// view fills the widget.
-    #[must_use]
-    pub fn tab_bar(mut self, visible: bool) -> Self {
-        self.tab_bar_visible = visible;
-        self
-    }
-
-    /// Alias of [`Self::tab_bar`].
-    #[must_use]
-    pub fn show_tab_bar(self, visible: bool) -> Self {
-        self.tab_bar(visible)
-    }
-
-    /// Let the user change the active view (`true`, the default) or hold
-    /// them to it (see [`SqllyDataTable::set_tab_switching`] for what
-    /// happens to drills).
-    #[must_use]
-    pub fn tab_switching(mut self, enabled: bool) -> Self {
-        self.tab_switching = enabled;
-        self
-    }
-
-    /// Choose which decorative chrome is drawn (default
-    /// [`GridChrome::full`]).
-    #[must_use]
-    pub fn chrome(mut self, chrome: GridChrome) -> Self {
-        self.chrome = chrome;
-        self
-    }
-
-    /// Set the initial width of the expanded chart control panel.
-    #[must_use]
-    pub fn chart_sidebar_width(mut self, width: f32) -> Self {
-        self.chart_sidebar_width = width.clamp(MIN_PIVOT_SIDEBAR_WIDTH, MAX_PIVOT_SIDEBAR_WIDTH);
-        self
-    }
-
-    /// Register a save-configuration action for the chart view. While
-    /// registered, the chart controls sidebar shows a save button next to
-    /// the Type section that invokes `handler` with the live
-    /// [`ChartConfig`] (persist it and pass it back to
-    /// [`SqllyDataTableBuilder::chart`] on the next launch). Without a
-    /// handler the button is not rendered. Only takes effect together with
-    /// [`SqllyDataTableBuilder::chart`].
-    #[must_use]
-    pub fn chart_save_config(mut self, handler: impl Fn(&ChartConfig, &mut App) + 'static) -> Self {
-        self.chart_save_config_handler = Some(std::rc::Rc::new(handler));
-        self
-    }
-
-    /// Build the widget inside the supplied [`gpui::App`].
-    pub fn build(self, cx: &mut App) -> SqllyDataTable {
-        let focus = cx.focus_handle();
-        let provider = self.context_menu_provider;
-        let row_actions = self.row_actions;
-        let context_menu_visibility = self.context_menu_visibility;
-        let theme_override = self.theme;
-        let theme_family = self.theme_family;
-        let debug_bar = self.debug_bar;
-        let grouped_column = self.grouped_column;
-        let pivot_config = self.pivot;
-        let pivot_sidebar_position = self.pivot_sidebar_position;
-        let pivot_sidebar_mode = self.pivot_sidebar_mode;
-        let pivot_sidebar_width = self.pivot_sidebar_width;
-        let pivot_row_height = self.pivot_row_height;
-        let pivot_column_width = self.pivot_column_width;
-        let frozen_columns = self.frozen_columns;
-        let follow_system_appearance = theme_override.is_none();
-        let state = cx.new(|cx| {
-            let mut s = GridState::new(self.data, self.config, focus.clone());
-            s.context_menu_provider = provider;
-            s.set_row_actions(row_actions);
-            s.context_menu_visibility = context_menu_visibility;
-            s.debug_bar_enabled = debug_bar;
-            s.set_grouped_column(grouped_column);
-            s.set_frozen_columns(frozen_columns);
-            s.self_weak = Some(cx.weak_entity());
-            if let Some(family) = theme_family {
-                s.theme = family.light.clone();
-                s.theme_family = family;
-            }
-            if let Some(theme) = theme_override {
-                s.theme = theme;
-            }
-            s
-        });
-        let pivot_menu_provider = self.pivot_context_menu_provider;
-        let pivot_save_config_handler = self.pivot_save_config_handler;
-        let pivot = pivot_config.map(|cfg| {
-            build_pivot_parts(
-                &state,
-                cfg,
-                pivot_menu_provider,
-                pivot_save_config_handler,
-                pivot_row_height,
-                pivot_column_width,
-                cx,
-            )
-        });
-        let chart_config = self.chart;
-        let chart_save_config_handler = self.chart_save_config_handler;
-        let chart_sidebar_position = self.chart_sidebar_position;
-        let chart_sidebar_mode = self.chart_sidebar_mode;
-        let available_tabs = self.available_tabs;
-        let tab_bar_visible = self.tab_bar_visible;
-        let tab_switching = self.tab_switching;
-        let chrome = self.chrome;
-        let chart_sidebar_width = self.chart_sidebar_width;
-        let chart =
-            chart_config.map(|cfg| build_chart_parts(&state, cfg, chart_save_config_handler, cx));
-        let mut table = SqllyDataTable {
-            state,
-            pivot,
-            active_tab: GridTab::Grid,
-            pivot_locked: false,
-            pivot_status: None,
-            pivot_sidebar_position,
-            pivot_sidebar_mode,
-            pivot_sidebar_width,
-            pivot_sidebar_resize: None,
-            pivot_sidebar_width_dirty: false,
-            drill_filter: None,
-            chart,
-            chart_locked: false,
-            chart_status: None,
-            chart_sidebar_position,
-            chart_sidebar_mode,
-            chart_sidebar_width,
-            chart_sidebar_resize: None,
-            chart_sidebar_width_dirty: false,
-            follow_system_appearance,
-            appearance_subscription: None,
-            row_source: None,
-            row_source_drill_handler: None,
-            drill_clear_handler: None,
-            available_tabs,
-            tab_bar_visible,
-            tab_switching,
-            chrome,
-        };
-        table.ensure_active_tab_offered();
-        table.push_drill_routing(cx);
-        table.push_chrome_into_states(cx);
-        table
-    }
-}
-
 impl Focusable for SqllyDataTable {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.state.read(cx).focus_handle.clone()
@@ -1733,7 +1279,7 @@ impl Render for SqllyDataTable {
         // compare when nothing changed). A locked view keeps its snapshot.
         if !self.is_default_tab_layout() {
             match self.active_tab {
-                GridTab::Pivot if !self.pivot_locked => self.sync_pivot_source(cx),
+                GridTab::Pivot if !self.pivot_locked => self.sync_pivot_source_with(true, cx),
                 GridTab::Chart if !self.chart_locked => self.sync_chart_source(cx),
                 _ => {}
             }
@@ -2496,25 +2042,28 @@ impl SqllyDataTable {
         // and spawned yet another task, stacking concurrent loops that each
         // apply a scroll delta per tick and multiply the effective speed
         // without bound. The task clears the flag when it exits.
+        // The timer loops below hold only a weak handle, so a grid that is
+        // closed mid-drag/glide/hover is freed at once and its loop ends at
+        // the next tick instead of keeping the state alive.
         if self.state.read(cx).is_dragging && !self.state.read(cx).edge_scroll_active {
             self.state.update(cx, |s, _cx| s.edge_scroll_active = true);
-            let state_edge = self.state.clone();
+            let state_edge = self.state.downgrade();
             cx.spawn(async move |_weak, cx| {
                 loop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(EDGE_SCROLL_TICK_MS))
                         .await;
-                    let scrolled =
-                        cx.update(|cx| state_edge.update(cx, |s, _cx| s.apply_edge_scroll()));
-                    if scrolled {
-                        state_edge.update(cx, |_s, cx| cx.notify());
-                    }
-                    let dragging = cx.update(|cx| state_edge.read(cx).is_dragging);
-                    if !dragging {
+                    let tick = state_edge.update(cx, |s, cx| {
+                        if s.apply_edge_scroll() {
+                            cx.notify();
+                        }
+                        s.is_dragging
+                    });
+                    if !matches!(tick, Ok(true)) {
                         break;
                     }
                 }
-                cx.update(|cx| state_edge.update(cx, |s, _cx| s.edge_scroll_active = false));
+                let _ = state_edge.update(cx, |s, _cx| s.edge_scroll_active = false);
             })
             .detach();
         }
@@ -2528,55 +2077,82 @@ impl SqllyDataTable {
             && !self.state.read(cx).scroll_anim_active
         {
             self.state.update(cx, |s, _cx| s.scroll_anim_active = true);
-            let state_phys = self.state.clone();
+            let state_phys = self.state.downgrade();
             cx.spawn(async move |_weak, cx| {
                 loop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(EDGE_SCROLL_TICK_MS))
                         .await;
-                    let (changed, active) =
-                        cx.update(|cx| state_phys.update(cx, |s, _cx| s.step_scroll_physics()));
-                    if changed {
-                        // Same pacing as wheel input: the glide/bounce loop
-                        // runs at 60 Hz and would otherwise repaint between
-                        // the paced wheel frames.
-                        state_phys.update(cx, |s, cx| s.request_scroll_repaint(cx));
-                    }
-                    if !active {
+                    let step = state_phys.update(cx, |s, cx| {
+                        let (changed, active) = s.step_scroll_physics();
+                        if changed {
+                            // Same pacing as wheel input: the glide/bounce
+                            // loop runs at 60 Hz and would otherwise repaint
+                            // between the paced wheel frames.
+                            s.request_scroll_repaint(cx);
+                        }
+                        active
+                    });
+                    if !matches!(step, Ok(true)) {
                         break;
                     }
                 }
-                cx.update(|cx| state_phys.update(cx, |s, _cx| s.scroll_anim_active = false));
+                let _ = state_phys.update(cx, |s, _cx| s.scroll_anim_active = false);
             })
             .detach();
         }
 
-        // Header-tooltip dwell timer: same guarded single-loop pattern as the
-        // two timers above. While a hovered header with tooltip text waits
-        // out the dwell delay, tick until it is ready (or the hover moved
-        // off), then notify once so the overlay appears.
+        // Header-tooltip dwell timer: same guarded single-task pattern. It
+        // sleeps exactly the remaining dwell (re-checking in case the hover
+        // moved to another header meanwhile), then notifies once so the
+        // overlay appears.
         if self.state.read(cx).header_tooltip_pending()
             && !self.state.read(cx).header_tooltip_timer_active
         {
             self.state
                 .update(cx, |s, _cx| s.header_tooltip_timer_active = true);
-            let state_tt = self.state.clone();
+            let state_tt = self.state.downgrade();
             cx.spawn(async move |_weak, cx| {
-                loop {
+                while let Ok(Some(wait)) = state_tt.update(cx, |s, _| s.header_tooltip_wait()) {
+                    cx.background_executor().timer(wait).await;
+                }
+                let _ = state_tt.update(cx, |s, cx| {
+                    s.header_tooltip_timer_active = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        // Filter-operand debounce on large grids (see
+        // `GridState::filter_apply_due`): wait out the pause, then apply.
+        if self.state.read(cx).filter_apply_due.is_some()
+            && !self.state.read(cx).filter_apply_timer_active
+        {
+            self.state
+                .update(cx, |s, _cx| s.filter_apply_timer_active = true);
+            let state_filter = self.state.downgrade();
+            cx.spawn(async move |_weak, cx| {
+                // Sleep one debounce interval at a time until an interval
+                // passes with no further keystroke, then apply.
+                while let Ok(Some(edit)) = state_filter.update(cx, |s, _| s.pending_filter_edit()) {
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(50))
+                        .timer(crate::grid::state::FILTER_APPLY_DEBOUNCE)
                         .await;
-                    let pending = cx.update(|cx| state_tt.read(cx).header_tooltip_pending());
-                    if !pending {
+                    let applied = state_filter.update(cx, |s, cx| {
+                        if s.pending_filter_edit() == Some(edit) {
+                            s.flush_filter_apply();
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !matches!(applied, Ok(false)) {
                         break;
                     }
                 }
-                cx.update(|cx| {
-                    state_tt.update(cx, |s, cx| {
-                        s.header_tooltip_timer_active = false;
-                        cx.notify();
-                    })
-                });
+                let _ = state_filter.update(cx, |s, _| s.filter_apply_timer_active = false);
             })
             .detach();
         }
@@ -2590,29 +2166,23 @@ impl SqllyDataTable {
             .bg(bg)
             .child(
                 canvas(
-                    move |bounds, window, cx| -> PaintData {
+                    move |bounds, window, cx| -> GridFrame {
                         let viewport = window.viewport_size();
                         state_canvas.update(cx, |s, cx| {
-                            let mut dirty = false;
                             if s.bounds != bounds {
                                 s.bounds = bounds;
                                 s.clamp_scroll_to_bounds();
-                                dirty = true;
+                                cx.notify();
                             }
                             if s.window_viewport != viewport {
                                 s.window_viewport = viewport;
                             }
-                            if dirty {
-                                cx.notify();
-                            }
-                        });
-                        let s = state_canvas.read(cx);
-                        let mut data = PaintData::from_state(s);
-                        data.focused = s.focus_handle.is_focused(window);
-                        data
+                            let focused = s.focus_handle.is_focused(window);
+                            build_grid_frame(s, window, bounds, focused)
+                        })
                     },
-                    move |bounds, data, window, cx| {
-                        paint_grid(&data, window, cx, bounds);
+                    move |_bounds, frame, window, cx| {
+                        frame.paint(window, cx);
                     },
                 )
                 .flex_1(),
@@ -2667,7 +2237,7 @@ impl SqllyDataTable {
                         let rel = state_inner::to_grid_relative(event.position, s.bounds.origin);
                         if s.context_menu.is_some() || s.filter_panel.is_some() {
                             s.context_menu = None;
-                            s.filter_panel = None;
+                            s.close_filter_panel();
                         }
                         s.handle_mouse_down_with_modifiers(
                             rel,
@@ -2697,7 +2267,7 @@ impl SqllyDataTable {
                                 }
                                 _ => {
                                     s.context_menu = None;
-                                    s.filter_panel = None;
+                                    s.close_filter_panel();
                                 }
                             }
                             cx.notify();
@@ -2707,7 +2277,7 @@ impl SqllyDataTable {
                         // Provider exists — build custom menu.
                         let Some(target) = s.context_menu_target_from_hit(hit) else {
                             s.context_menu = None;
-                            s.filter_panel = None;
+                            s.close_filter_panel();
                             cx.notify();
                             return;
                         };
@@ -2732,7 +2302,7 @@ impl SqllyDataTable {
                             s.context_menu =
                                 Some(menu::ContextMenu::custom(col, pos, items, request));
                         }
-                        s.filter_panel = None;
+                        s.close_filter_panel();
                         cx.notify();
                     });
                 },
@@ -2770,11 +2340,9 @@ impl SqllyDataTable {
                 });
             })
             .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+                // Application shortcuts (quit, close window, ...) belong to
+                // the host; the grid only handles its own keys.
                 let ks = &event.keystroke;
-                if ks.modifiers.platform && ks.key == "q" {
-                    cx.quit();
-                    return;
-                }
                 state_key.update(cx, |s, cx| {
                     let kb = &s.config.key_bindings;
                     if kb.select_all.matches(ks) {
@@ -2794,768 +2362,4 @@ impl SqllyDataTable {
                 });
             })
     }
-}
-
-/// Build the context-menu overlay as a `deferred` + `anchored` element so it
-/// paints — and receives mouse events — on top of everything, including
-/// regions outside the grid widget's own layout bounds. Returns `None` when no
-/// menu is open.
-///
-/// Positioning reuses [`menu::ContextMenu::resolved_position`] (window-viewport
-/// aware: flips up when there's no room below, shifts left at the right edge),
-/// then converts to absolute window coordinates for `anchored().position(..)`.
-/// Each selectable row carries its own `on_mouse_down` (dispatch) and
-/// `on_mouse_move` (hover highlight) handlers; a full-screen backdrop behind
-/// the menu dismisses it on any outside click.
-fn render_context_menu_overlay(
-    state: &Entity<GridState>,
-    cx: &mut Context<SqllyDataTable>,
-) -> Vec<gpui::AnyElement> {
-    let s = state.read(cx);
-    let Some(menu) = s.context_menu.clone() else {
-        return Vec::new();
-    };
-    let theme = s.theme.clone();
-    let animations = s.config.animations;
-    let cw = s.char_width;
-    let grid_ox = f32::from(s.bounds.origin.x);
-    let grid_oy = f32::from(s.bounds.origin.y);
-    let viewport = s.window_viewport;
-    let vw = f32::from(viewport.width);
-    let vh = f32::from(viewport.height);
-
-    let rects = menu.level_rects(grid_ox, grid_oy, vw, vh, cw);
-    let mut panels: Vec<gpui::AnyElement> = Vec::with_capacity(rects.len());
-    for (level, rect) in rects.iter().enumerate() {
-        let Some(items) = menu.level_items(level) else {
-            break;
-        };
-        let highlighted = menu.highlighted_row(level);
-        let open_row = menu.open.get(level).map(|o| o.row);
-        let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(items.len());
-        for (row_idx, item) in items.iter().enumerate() {
-            if matches!(item, MenuItem::Separator) {
-                rows.push(
-                    div()
-                        .h(px(menu::MENU_ITEM_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(div().mx(px(4.0)).h(px(1.0)).w_full().bg(theme.grid_line))
-                        .into_any_element(),
-                );
-                continue;
-            }
-            let label = item.label().unwrap_or_default();
-            let is_submenu = item.is_submenu();
-            let lit = highlighted == Some(row_idx) || open_row == Some(row_idx);
-
-            let state_click = state.clone();
-            let state_hover = state.clone();
-            let mut row = div()
-                .h(px(menu::MENU_ITEM_HEIGHT))
-                .px(px(menu::MENU_PADDING_X))
-                .flex()
-                .items_center()
-                .text_color(theme.menu_fg)
-                .text_size(px(menu::MENU_FONT_SIZE))
-                .child(div().flex_1().child(label))
-                .on_mouse_move(move |_e: &MouseMoveEvent, _window, cx| {
-                    state_hover.update(cx, |s, cx| {
-                        hover_context_menu_row(s, level, row_idx, is_submenu, cx);
-                    });
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    move |_e: &MouseDownEvent, _window, cx| {
-                        state_click.update(cx, |s, cx| {
-                            let activation = s
-                                .context_menu
-                                .as_ref()
-                                .and_then(|m| m.activation_at(level, row_idx));
-                            match activation {
-                                Some(activation) => s.activate_context_menu(activation),
-                                None => {
-                                    if let Some(m) = s.context_menu.as_mut() {
-                                        m.open_submenu(level, row_idx);
-                                        m.hover_gen += 1;
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                    },
-                );
-            if is_submenu {
-                row = row.child(
-                    div()
-                        .pl(px(8.0))
-                        .text_color(theme.menu_fg)
-                        .child(menu::SUBMENU_ARROW),
-                );
-            }
-            if lit {
-                row = row.bg(theme.menu_hover_bg);
-            }
-            rows.push(row.into_any_element());
-        }
-
-        let menu_body = div()
-            .flex()
-            .flex_col()
-            .w(px(rect.w))
-            .py(px(menu::MENU_INNER_PAD))
-            .bg(theme.menu_bg)
-            .border_1()
-            .border_color(theme.grid_line)
-            .children(rows);
-
-        let mut panel = div().occlude().child(if level == 0 {
-            crate::grid::motion::pop_in(menu_body, "grid-context-menu", animations)
-                .into_any_element()
-        } else {
-            menu_body.into_any_element()
-        });
-        if level == 0 {
-            // A press outside every open level dismisses the menu. Submenus
-            // are separate overlays, so a press inside one is "outside" the
-            // top level and must be checked against all of them.
-            let state_backdrop = state.clone();
-            let all_rects = rects.clone();
-            panel = panel.on_mouse_down_out(move |e: &MouseDownEvent, _window, cx| {
-                let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
-                if all_rects.iter().any(|r| r.contains(x, y)) {
-                    return;
-                }
-                state_backdrop.update(cx, |s, cx| {
-                    if s.context_menu.is_some() {
-                        s.context_menu = None;
-                        s.filter_panel = None;
-                        cx.notify();
-                    }
-                });
-            });
-        }
-        panels.push(
-            deferred(
-                anchored()
-                    .position(point(px(rect.x), px(rect.y)))
-                    .child(panel),
-            )
-            .with_priority(CONTEXT_MENU_PRIORITY + level)
-            .into_any_element(),
-        );
-    }
-    panels
-}
-
-/// Pointer moved onto `row` at menu `level`. Highlights it. A submenu row
-/// opens its submenu at once when nothing deeper is open; when another
-/// submenu is open, switching to this row (or closing it, for an action row)
-/// waits [`menu::SUBMENU_HOVER_DELAY_MS`] so the pointer can cut across
-/// sibling rows on its way into the open child without it collapsing.
-fn hover_context_menu_row(
-    s: &mut GridState,
-    level: usize,
-    row: usize,
-    is_submenu: bool,
-    cx: &mut Context<GridState>,
-) {
-    let Some(m) = s.context_menu.as_mut() else {
-        return;
-    };
-    if m.highlighted_row(level) == Some(row) && m.open.len() <= level + 1 {
-        return;
-    }
-    m.set_highlight(level, row);
-    m.hover_gen += 1;
-    let gen = m.hover_gen;
-    let child_open = m.open.len() > level;
-    let this_open = m.open.get(level).map(|o| o.row) == Some(row);
-    if this_open {
-        // Back on the row whose submenu is showing: keep it, close anything
-        // deeper that a sibling inside it had opened.
-        m.close_below(level + 1);
-    } else if is_submenu && !child_open {
-        m.open_submenu(level, row);
-    } else if child_open {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(
-                    menu::SUBMENU_HOVER_DELAY_MS,
-                ))
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                let Some(m) = s.context_menu.as_mut() else {
-                    return;
-                };
-                if m.hover_gen != gen {
-                    return;
-                }
-                if is_submenu {
-                    m.open_submenu(level, row);
-                } else {
-                    m.close_below(level);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    cx.notify();
-}
-
-/// Fixed width of the filter popover, in pixels.
-const FILTER_PANEL_WIDTH: f32 = 300.0;
-/// Max number of distinct value rows rendered at once (search narrows the set).
-const FILTER_PANEL_MAX_ROWS: usize = 200;
-
-/// Build the Numbers-style per-column filter popover as a `deferred` +
-/// `anchored` overlay, using the exact mechanism as
-/// [`render_context_menu_overlay`] so it paints and receives events outside the
-/// grid's own layout bounds. Returns `None` when no panel is open.
-#[allow(clippy::too_many_lines)]
-fn render_filter_panel_overlay(
-    state: &Entity<GridState>,
-    cx: &mut Context<SqllyDataTable>,
-) -> Option<impl IntoElement> {
-    let s = state.read(cx);
-    let panel = s.filter_panel.clone()?;
-    let theme = s.theme.clone();
-    let animations = s.config.animations;
-    let col = panel.col;
-    let current_sort = s.sort;
-    let filter_active = s.filters.get(col).is_some_and(|f| f.is_active());
-    let grid_ox = f32::from(s.bounds.origin.x);
-    let grid_oy = f32::from(s.bounds.origin.y);
-
-    // Anchor (grid-relative) -> absolute window coords. The default
-    // `SwitchAnchor` fit mode on `anchored()` handles viewport-edge flipping
-    // automatically using the actual rendered height, so we don't need a
-    // manual estimate or flip calculation here.
-    let abs_x = grid_ox + f32::from(panel.anchor.x);
-    let abs_y = grid_oy + f32::from(panel.anchor.y);
-
-    // Palette (all `Hsla` are `Copy`, so they move freely into closures).
-    let c_bg = theme.menu_bg;
-    let c_line = theme.grid_line;
-    let c_fg = theme.menu_fg;
-    let c_accent = theme.sort_indicator;
-    let c_hover = theme.menu_hover_bg;
-    let c_muted = theme.muted_text;
-
-    let checkbox = {
-        let theme = theme.clone();
-        move |checked: bool| crate::grid::checkbox(checked, &theme)
-    };
-
-    // --- Sort row -----------------------------------------------------------
-    let (asc_active, desc_active) = match current_sort {
-        Some((c, SortDirection::Ascending)) if c == col => (true, false),
-        Some((c, SortDirection::Descending)) if c == col => (false, true),
-        _ => (false, false),
-    };
-    let st_asc = state.clone();
-    let st_desc = state.clone();
-    let sort_row = div()
-        .flex()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex_1()
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(c_line)
-                .bg(if asc_active { c_accent } else { c_hover })
-                .cursor_pointer()
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.sort_ascending",
-                ))
-                .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                    st_asc.update(cx, |s, cx| {
-                        s.set_panel_sort(SortDirection::Ascending);
-                        cx.notify();
-                    });
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(c_line)
-                .bg(if desc_active { c_accent } else { c_hover })
-                .cursor_pointer()
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.sort_descending",
-                ))
-                .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                    st_desc.update(cx, |s, cx| {
-                        s.set_panel_sort(SortDirection::Descending);
-                        cx.notify();
-                    });
-                }),
-        );
-
-    // --- Operator dropdown --------------------------------------------------
-    let st_op_toggle = state.clone();
-    let op_button = div()
-        .h(px(26.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .border_1()
-        .border_color(c_line)
-        .bg(c_bg)
-        .cursor_pointer()
-        .child(panel.current_op_label())
-        .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-            st_op_toggle.update(cx, |s, cx| {
-                s.toggle_filter_op_menu();
-                cx.notify();
-            });
-        });
-
-    let op_menu = panel.op_menu_open.then(|| {
-        let mut items: Vec<gpui::AnyElement> = Vec::new();
-        for (i, label) in panel.op_labels().iter().enumerate() {
-            let selected = i == panel.op_index;
-            let st_pick = state.clone();
-            items.push(
-                div()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .bg(if selected { c_accent } else { c_bg })
-                    .cursor_pointer()
-                    .child(label.clone())
-                    .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                        st_pick.update(cx, |s, cx| {
-                            s.set_filter_operator(i);
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element(),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(c_line)
-            .bg(c_bg)
-            .children(items)
-    });
-
-    // --- Operand field(s) ---------------------------------------------------
-    let operand_field = |value: &str, focused: bool, placeholder: &str, input: FilterInput| {
-        let st_focus = state.clone();
-        let (text, is_placeholder) = if value.is_empty() {
-            (placeholder.to_owned(), true)
-        } else {
-            (value.to_owned(), false)
-        };
-        div()
-            .h(px(26.0))
-            .px(px(6.0))
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .border_1()
-            .border_color(if focused { c_accent } else { c_line })
-            .bg(c_bg)
-            .cursor_pointer()
-            .child(
-                div()
-                    .text_color(if is_placeholder { c_muted } else { c_fg })
-                    .child(text),
-            )
-            .children(focused.then(|| div().w(px(1.0)).h(px(14.0)).bg(c_accent)))
-            .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                st_focus.update(cx, |s, cx| {
-                    s.set_filter_focus(input);
-                    cx.notify();
-                });
-            })
-    };
-
-    let operand_placeholder = if panel.kind == crate::data::ColumnKind::Date {
-        crate::localization::text("datatable.grid.filter_panel.date_operand_placeholder")
-    } else if crate::filter::uses_number_ops(panel.kind) {
-        crate::localization::text("datatable.grid.filter_panel.number_operand_placeholder")
-    } else if panel.op_index == 7 {
-        crate::localization::text("datatable.grid.filter_panel.regex_operand_placeholder")
-    } else {
-        crate::localization::text("datatable.grid.filter_panel.text_operand_placeholder")
-    };
-    let operands = panel.needs_operand().then(|| {
-        let mut row = div().flex().flex_col().gap(px(4.0)).child(operand_field(
-            &panel.operand_a.value,
-            panel.focus == FilterInput::OperandA,
-            &operand_placeholder,
-            FilterInput::OperandA,
-        ));
-        if panel.needs_second_operand() {
-            row = row
-                .child(div().text_color(c_muted).text_size(px(11.0)).child(
-                    crate::localization::text("datatable.grid.filter_panel.second_operand_and"),
-                ))
-                .child(operand_field(
-                    &panel.operand_b.value,
-                    panel.focus == FilterInput::OperandB,
-                    &operand_placeholder,
-                    FilterInput::OperandB,
-                ));
-        }
-        row
-    });
-
-    // --- Search box ---------------------------------------------------------
-    let st_search = state.clone();
-    let search_focused = panel.focus == FilterInput::Search;
-    let (search_text, search_is_ph) = if panel.search.value.is_empty() {
-        (
-            crate::localization::text("datatable.grid.filter_panel.search_placeholder"),
-            true,
-        )
-    } else {
-        (panel.search.value.clone(), false)
-    };
-    let search_box = div()
-        .h(px(26.0))
-        .px(px(6.0))
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-        .border_1()
-        .border_color(if search_focused { c_accent } else { c_line })
-        .bg(c_bg)
-        .cursor_pointer()
-        .child(
-            div()
-                .text_color(if search_is_ph { c_muted } else { c_fg })
-                .child(search_text),
-        )
-        .children(search_focused.then(|| div().w(px(1.0)).h(px(14.0)).bg(c_accent)))
-        .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-            st_search.update(cx, |s, cx| {
-                s.set_filter_focus(FilterInput::Search);
-                cx.notify();
-            });
-        });
-
-    // --- (Select All) + value checklist ------------------------------------
-    let st_all = state.clone();
-    let select_all_row = div()
-        .id("filter-select-all")
-        .h(px(24.0))
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(4.0))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(move |style| style.bg(c_hover))
-        .child(checkbox(panel.all_checked()))
-        .child(crate::localization::text(
-            "datatable.grid.filter_panel.select_all",
-        ))
-        .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-            st_all.update(cx, |s, cx| {
-                s.toggle_filter_select_all();
-                cx.notify();
-            });
-        });
-
-    let visible = panel.visible_indices();
-    let mut value_rows: Vec<gpui::AnyElement> = Vec::new();
-    for &idx in visible.iter().take(FILTER_PANEL_MAX_ROWS) {
-        let row = &panel.distinct[idx];
-        let st_val = state.clone();
-        value_rows.push(
-            div()
-                .id(("filter-value", idx))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(4.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(move |style| style.bg(c_hover))
-                .child(checkbox(row.checked))
-                .child(div().text_color(c_fg).child(row.label.clone()))
-                .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                    st_val.update(cx, |s, cx| {
-                        s.toggle_filter_value(idx);
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-        );
-    }
-    let truncated = visible.len() > FILTER_PANEL_MAX_ROWS;
-    let value_list = div()
-        .id("filter-value-list")
-        .flex()
-        .flex_col()
-        .max_h(px(180.0))
-        .overflow_y_scroll()
-        .children(value_rows)
-        .children(truncated.then(|| {
-            div()
-                .text_color(c_muted)
-                .text_size(px(11.0))
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.refine_search",
-                ))
-        }));
-
-    // --- Clear (left, disabled when no active filter) + Close (right) -----
-    let st_clear = state.clone();
-    let st_close = state.clone();
-    let clear_bg = if filter_active { c_hover } else { c_bg };
-    let clear_fg = if filter_active { c_fg } else { c_muted };
-    let clear_border = if filter_active { c_line } else { c_muted };
-    let buttons_row = div()
-        .flex()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex_1()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(clear_border)
-                .bg(clear_bg)
-                .text_color(clear_fg)
-                .cursor_pointer()
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.clear_filter",
-                ))
-                .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                    if !filter_active {
-                        return;
-                    }
-                    st_clear.update(cx, |s, cx| {
-                        s.clear_filter_panel();
-                        cx.notify();
-                    });
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(c_line)
-                .bg(c_hover)
-                .cursor_pointer()
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.close",
-                ))
-                .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
-                    st_close.update(cx, |s, cx| {
-                        s.filter_panel = None;
-                        cx.notify();
-                    });
-                }),
-        );
-
-    let panel_body = div()
-        .flex()
-        .flex_col()
-        .w(px(FILTER_PANEL_WIDTH))
-        .p(px(10.0))
-        .gap(px(8.0))
-        .bg(c_bg)
-        .border_1()
-        .border_color(c_line)
-        .text_color(c_fg)
-        .text_size(px(13.0))
-        .child(
-            div()
-                .text_color(c_muted)
-                .text_size(px(11.0))
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.sort_heading",
-                )),
-        )
-        .child(sort_row)
-        .child(
-            div()
-                .text_color(c_muted)
-                .text_size(px(11.0))
-                .child(crate::localization::text(
-                    "datatable.grid.filter_panel.filter_heading",
-                )),
-        )
-        .child(op_button)
-        .children(op_menu)
-        .children(operands)
-        .child(search_box)
-        .child(select_all_row)
-        .child(value_list)
-        .child(buttons_row);
-
-    let st_backdrop = state.clone();
-    let overlay = deferred(
-        anchored()
-            .anchor(Anchor::BottomLeft)
-            .position(point(px(abs_x), px(abs_y)))
-            .child(
-                div()
-                    .occlude()
-                    .child(crate::grid::motion::pop_in(
-                        panel_body,
-                        "grid-filter-panel",
-                        animations,
-                    ))
-                    .on_mouse_down_out(move |_e: &MouseDownEvent, _window, cx| {
-                        st_backdrop.update(cx, |s, cx| {
-                            if s.filter_panel.is_some() {
-                                s.filter_panel = None;
-                                cx.notify();
-                            }
-                        });
-                    }),
-            ),
-    )
-    .with_priority(CONTEXT_MENU_PRIORITY);
-
-    Some(overlay)
-}
-
-/// Build the header-tooltip overlay: a small `deferred` + `anchored` card
-/// just below the header row at the pointer's x, shown once the pointer has
-/// rested on a header for the process-wide tooltip delay and the host
-/// configured `ColumnOverride::header_tooltip` text for that column. Hidden
-/// while a context menu, filter popover, or busy scrim owns the surface.
-fn render_header_tooltip_overlay(
-    state: &Entity<GridState>,
-    cx: &mut Context<SqllyDataTable>,
-) -> Option<impl IntoElement> {
-    let s = state.read(cx);
-    if s.context_menu.is_some() || s.filter_panel.is_some() || s.busy.is_some() {
-        return None;
-    }
-    let (_col, text) = s.header_tooltip_ready()?;
-    let text = text.to_string();
-    let theme = s.theme.clone();
-    let pos = s.last_mouse_pos?;
-    let x = f32::from(pos.x) + 6.0;
-    let y = f32::from(s.bounds.origin.y) + s.header_height + 4.0;
-
-    let overlay = deferred(
-        anchored().position(point(px(x), px(y))).child(
-            div()
-                .px(px(8.0))
-                .py(px(5.0))
-                .max_w(px(420.0))
-                .rounded(px(4.0))
-                .bg(theme.menu_bg)
-                .border_1()
-                .border_color(theme.grid_line)
-                .text_color(theme.menu_fg)
-                .text_size(px(12.0))
-                .child(text),
-        ),
-    );
-    Some(overlay)
-}
-
-/// Renders the loading overlay while a background task runs. Returns `None`
-/// when the grid is not busy. Painted as an absolute, input-occluding scrim
-/// over the whole grid area with a centered card showing the task label and a
-/// progress bar (determinate when progress is known, otherwise an animated
-/// indeterminate bar).
-fn render_busy_overlay(
-    state: &Entity<GridState>,
-    cx: &mut Context<SqllyDataTable>,
-) -> Option<impl IntoElement> {
-    let s = state.read(cx);
-    let busy = s.busy.clone()?;
-    let theme = s.theme.clone();
-    let animations = s.config.animations;
-    let track = theme.grid_line;
-    let accent = theme.sort_indicator;
-
-    let bar: gpui::AnyElement = if let Some(p) = busy.progress {
-        let p = p.clamp(0.0, 1.0);
-        div()
-            .h_full()
-            .w(relative(p))
-            .rounded(px(3.0))
-            .bg(accent)
-            .into_any_element()
-    } else {
-        div()
-            .h_full()
-            .w(relative(0.3))
-            .rounded(px(3.0))
-            .bg(accent)
-            .with_animation(
-                "busy-indeterminate",
-                Animation::new(std::time::Duration::from_millis(900))
-                    .repeat()
-                    .with_easing(pulsating_between(0.15, 0.85)),
-                |el, delta| el.w(relative(delta)),
-            )
-            .into_any_element()
-    };
-
-    let card = div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .p(px(16.0))
-        .min_w(px(220.0))
-        .rounded(px(8.0))
-        .bg(theme.menu_bg)
-        .border_1()
-        .border_color(theme.grid_line)
-        .child(
-            div()
-                .text_color(theme.menu_fg)
-                .text_size(px(14.0))
-                .child(busy.label.clone()),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(6.0))
-                .rounded(px(3.0))
-                .bg(track)
-                .child(bar),
-        );
-
-    let overlay = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme.overlay_scrim)
-        .child(card);
-
-    Some(crate::grid::motion::fade_in(
-        overlay,
-        "grid-busy-overlay",
-        crate::grid::motion::SCRIM_ENTER_MS,
-        animations,
-    ))
 }

@@ -21,7 +21,7 @@ A configurable data grid component for GPUI, built for the needs of [sqlly.app](
 [dependencies]
 gpui = { package = "gpui-pre", version = "0.3.14" }
 gpui-component = "0.11"
-sqlly-datatable = "12.0"
+sqlly-datatable = "13.0"
 ```
 
 Call `sqlly_datatable::init(cx)` once at startup (it forwards to `gpui_component::init`, installing the toolkit theme the embedded widgets read). Hosts that already initialize `gpui-component` themselves can skip it.

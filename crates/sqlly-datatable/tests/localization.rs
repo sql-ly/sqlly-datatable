@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 use std::collections::HashSet;
 
 use sqlly_datatable::format::format_relative_date;
@@ -116,28 +118,13 @@ fn injection_formatting_fallback_and_literal_coverage() {
     assert_eq!(menu_label(MenuAction::SelectColumn), "Select column");
 
     let mut unique = HashSet::new();
-    let implementation = [
-        include_str!("../src/data.rs"),
-        include_str!("../src/format.rs"),
-        include_str!("../src/grid/menu.rs"),
-        include_str!("../src/grid/paint.rs"),
-        include_str!("../src/grid/search.rs"),
-        include_str!("../src/grid/state.rs"),
-        include_str!("../src/grid/widget.rs"),
-        include_str!("../src/chart/config.rs"),
-        include_str!("../src/chart/model.rs"),
-        include_str!("../src/chart/sidebar.rs"),
-        include_str!("../src/chart/state.rs"),
-        include_str!("../src/chart/stream.rs"),
-        include_str!("../src/chart/widget.rs"),
-        include_str!("../src/pivot/aggregation.rs"),
-        include_str!("../src/pivot/context_menu.rs"),
-        include_str!("../src/pivot/engine.rs"),
-        include_str!("../src/pivot/paint.rs"),
-        include_str!("../src/pivot/sidebar.rs"),
-        include_str!("../src/pivot/state.rs"),
-    ]
-    .join("\n");
+    // Every source file of the crate, so moving code between files never
+    // hides a key from this check.
+    let implementation = source_files(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("readable source"))
+        .collect::<Vec<_>>()
+        .join("\n");
     for (key, default) in ENGLISH_DEFAULTS {
         assert!(unique.insert(*key), "duplicate key: {key}");
         assert!(
@@ -169,4 +156,21 @@ fn injection_formatting_fallback_and_literal_coverage() {
             "catalog key is not used by any visible-text implementation: {key}"
         );
     }
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn source_files(dir: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut pending = vec![std::path::PathBuf::from(dir)];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("readable source dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    out
 }

@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use crate::config::ResolvedColumnFormat;
 use crate::data::{CellValue, ColumnKind};
-use crate::format::format_cell;
+use crate::format::format_cell_into;
 
 /// Text ("like") operators offered for string-like columns
 /// ([`ColumnKind::Text`], [`ColumnKind::Boolean`], [`ColumnKind::None`]).
@@ -130,66 +130,150 @@ pub fn uses_number_ops(kind: ColumnKind) -> bool {
 }
 
 /// Evaluate a cell against a column filter. Empty/inert filters pass.
+///
+/// Convenience for one-off checks. To test many cells against the same
+/// filter, build a [`CompiledFilter`] once (it compiles a regex operand and
+/// lower-cases the text operand a single time) and call
+/// [`CompiledFilter::matches`].
 #[must_use]
 pub fn cell_passes_filter(
     value: &CellValue,
     fmt: &ResolvedColumnFormat,
     filter: &ColumnFilter,
 ) -> bool {
-    if !predicate_matches(value, fmt, &filter.predicate) {
-        return false;
-    }
-    if let Some(allowed) = &filter.values {
-        let (formatted, _) = format_cell(value, fmt);
-        if !allowed.contains(&formatted) {
-            return false;
+    CompiledFilter::new(filter).matches(value, fmt, &mut FilterScratch::default())
+}
+
+/// The text half of a compiled predicate.
+#[derive(Debug)]
+enum CompiledText {
+    /// Plain case-insensitive comparison against the lower-cased operand.
+    Plain { op: TextOp, needle: String },
+    /// A compiled case-insensitive regex; `None` when the pattern is invalid
+    /// (an invalid pattern matches nothing rather than erroring the grid).
+    Regex(Option<regex::Regex>),
+    /// An empty regex operand matches everything.
+    Any,
+}
+
+#[derive(Debug)]
+enum CompiledPredicate {
+    None,
+    Text(CompiledText),
+    Number { op: NumberOp, a: f64, b: f64 },
+}
+
+/// A [`ColumnFilter`] prepared for evaluation over many cells: the regex is
+/// compiled and the text operand lower-cased once, and each cell is
+/// formatted at most once even when both the predicate and the value list
+/// need its text.
+#[derive(Debug)]
+pub struct CompiledFilter<'a> {
+    predicate: CompiledPredicate,
+    values: Option<&'a HashSet<String>>,
+}
+
+/// Reusable buffers for [`CompiledFilter::matches`], so a scan over many
+/// rows does not allocate per cell.
+#[derive(Debug, Default)]
+pub struct FilterScratch {
+    text: String,
+    lower: String,
+}
+
+impl<'a> CompiledFilter<'a> {
+    /// Prepare `filter` for repeated evaluation.
+    #[must_use]
+    pub fn new(filter: &'a ColumnFilter) -> Self {
+        let predicate = match &filter.predicate {
+            FilterPredicate::None => CompiledPredicate::None,
+            FilterPredicate::Text {
+                op: TextOp::Matches,
+                operand,
+            } => CompiledPredicate::Text(if operand.is_empty() {
+                CompiledText::Any
+            } else {
+                CompiledText::Regex(
+                    regex::RegexBuilder::new(operand)
+                        .case_insensitive(true)
+                        .build()
+                        .ok(),
+                )
+            }),
+            FilterPredicate::Text { op, operand } => CompiledPredicate::Text(CompiledText::Plain {
+                op: *op,
+                needle: operand.to_lowercase(),
+            }),
+            FilterPredicate::Number { op, a, b } => CompiledPredicate::Number {
+                op: *op,
+                a: *a,
+                b: *b,
+            },
+        };
+        Self {
+            predicate,
+            values: filter.values.as_ref(),
         }
     }
-    true
+
+    /// `true` when this filter constrains nothing.
+    #[must_use]
+    pub fn is_inert(&self) -> bool {
+        matches!(self.predicate, CompiledPredicate::None) && self.values.is_none()
+    }
+
+    /// Evaluate one cell (formatted with `fmt`).
+    pub fn matches(
+        &self,
+        value: &CellValue,
+        fmt: &ResolvedColumnFormat,
+        scratch: &mut FilterScratch,
+    ) -> bool {
+        let needs_text =
+            matches!(self.predicate, CompiledPredicate::Text(_)) || self.values.is_some();
+        if needs_text {
+            format_cell_into(value, fmt, &mut scratch.text);
+        }
+        let predicate_ok = match &self.predicate {
+            CompiledPredicate::None => true,
+            CompiledPredicate::Number { op, a, b } => number_matches(value, *op, *a, *b),
+            CompiledPredicate::Text(CompiledText::Any) => true,
+            CompiledPredicate::Text(CompiledText::Regex(re)) => {
+                re.as_ref().is_some_and(|re| re.is_match(&scratch.text))
+            }
+            CompiledPredicate::Text(CompiledText::Plain { op, needle }) => {
+                let hay = lowercase_into(&scratch.text, &mut scratch.lower);
+                match op {
+                    TextOp::Contains => hay.contains(needle.as_str()),
+                    TextOp::DoesNotContain => !hay.contains(needle.as_str()),
+                    TextOp::BeginsWith => hay.starts_with(needle.as_str()),
+                    TextOp::EndsWith => hay.ends_with(needle.as_str()),
+                    TextOp::Is => hay == needle,
+                    TextOp::IsNot => hay != needle,
+                    // Compiled into `CompiledText::Regex`/`Any` above.
+                    TextOp::Matches => false,
+                }
+            }
+        };
+        predicate_ok
+            && self
+                .values
+                .is_none_or(|allowed| allowed.contains(&scratch.text))
+    }
 }
 
-fn predicate_matches(
-    value: &CellValue,
-    fmt: &ResolvedColumnFormat,
-    predicate: &FilterPredicate,
-) -> bool {
-    match predicate {
-        FilterPredicate::None => true,
-        FilterPredicate::Text { op, operand } => text_matches(value, fmt, *op, operand),
-        FilterPredicate::Number { op, a, b } => number_matches(value, *op, *a, *b),
+/// `text` lower-cased, reusing `buf`. ASCII text (the common case) is
+/// lowered byte-wise without allocating; anything else goes through
+/// [`str::to_lowercase`] for full Unicode semantics.
+fn lowercase_into<'b>(text: &str, buf: &'b mut String) -> &'b str {
+    buf.clear();
+    if text.is_ascii() {
+        buf.push_str(text);
+        buf.make_ascii_lowercase();
+    } else {
+        buf.push_str(&text.to_lowercase());
     }
-}
-
-fn text_matches(value: &CellValue, fmt: &ResolvedColumnFormat, op: TextOp, operand: &str) -> bool {
-    let (formatted, _) = format_cell(value, fmt);
-    if op == TextOp::Matches {
-        return regex_matches(&formatted, operand);
-    }
-    let hay = formatted.to_lowercase();
-    let needle = operand.to_lowercase();
-    match op {
-        TextOp::Contains => hay.contains(&needle),
-        TextOp::DoesNotContain => !hay.contains(&needle),
-        TextOp::BeginsWith => hay.starts_with(&needle),
-        TextOp::EndsWith => hay.ends_with(&needle),
-        TextOp::Is => hay == needle,
-        TextOp::IsNot => hay != needle,
-        TextOp::Matches => unreachable!("handled above"),
-    }
-}
-
-fn regex_matches(hay: &str, pattern: &str) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    match regex::RegexBuilder::new(pattern)
-        .case_insensitive(true)
-        .build()
-    {
-        Ok(re) => re.is_match(hay),
-        // An invalid pattern matches nothing rather than erroring the grid.
-        Err(_) => false,
-    }
+    buf
 }
 
 /// Numeric projection used by number/date predicates. Non-numeric cells
@@ -243,10 +327,20 @@ pub fn parse_ymd_to_unix(s: &str) -> Option<i64> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
     let d: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if parts.next().is_some() || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
     Some(days_from_civil(y, m, d) * 86_400)
+}
+
+/// Days in month `m` (1-12) of proleptic Gregorian year `y`.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Howard Hinnant's `days_from_civil`: days since the Unix epoch for a proleptic
@@ -492,6 +586,45 @@ mod tests {
         assert!(parse_ymd_to_unix("2024-13-01").is_none());
         assert!(parse_ymd_to_unix("2024-01-32").is_none());
         assert!(parse_ymd_to_unix("2024-01-01-01").is_none());
+        assert!(parse_ymd_to_unix("2024-02-31").is_none());
+        assert!(parse_ymd_to_unix("2023-02-29").is_none());
+        assert!(parse_ymd_to_unix("2024-04-31").is_none());
+        assert!(parse_ymd_to_unix("2024-02-29").is_some(), "leap day");
+        assert!(
+            parse_ymd_to_unix("2000-02-29").is_some(),
+            "400-year leap day"
+        );
+        assert!(
+            parse_ymd_to_unix("1900-02-29").is_none(),
+            "century non-leap"
+        );
+    }
+
+    #[test]
+    fn compiled_filter_matches_like_the_one_shot_check() {
+        let fmt = resolved(ColumnKind::Text);
+        let cells = ["Hello World", "ÉCOLE", "abc123", ""].map(|t| CellValue::Text(t.into()));
+        let filters = [
+            text_filter(TextOp::Contains, "lo w"),
+            text_filter(TextOp::Is, "école"),
+            text_filter(TextOp::Matches, r"\d+$"),
+            text_filter(TextOp::Matches, ""),
+            text_filter(TextOp::Matches, "("),
+            text_filter(TextOp::DoesNotContain, "o"),
+        ];
+        let mut scratch = FilterScratch::default();
+        for filter in &filters {
+            let compiled = CompiledFilter::new(filter);
+            for cell in &cells {
+                assert_eq!(
+                    compiled.matches(cell, &fmt, &mut scratch),
+                    cell_passes_filter(cell, &fmt, filter),
+                    "{filter:?} on {cell:?}"
+                );
+            }
+        }
+        let unicode = CompiledFilter::new(&filters[1]);
+        assert!(unicode.matches(&cells[1], &fmt, &mut scratch));
     }
 
     #[test]

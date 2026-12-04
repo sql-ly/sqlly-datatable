@@ -20,12 +20,6 @@ gpui-kit-assets = { workspace = true }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 
-# `smol` pulls in `async-io`/`rustix`/`errno`, none of which build for
-# `wasm32-unknown-unknown`. It is currently unused in this crate, so gate it
-# off the wasm target to keep the web build compiling.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-smol = "2.0"
-
 # `std::time::SystemTime::now()` panics on wasm32-unknown-unknown; `web-time`
 # provides the same API backed by the JS clock (already in the dependency
 # graph via gpui's web backend).
@@ -33,5 +27,12 @@ smol = "2.0"
 web-time = "1"
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false }
 gpui = { workspace = true, features = ["test-support"] }
 serde_json = "1"
+
+# `cargo bench -p sqlly-datatable` — formatting, filtering, sorting, search,
+# and streaming appends over a few hundred thousand rows.
+[[bench]]
+name = "grid"
+harness = false

@@ -24,10 +24,37 @@ const F64_EXACT_DIGITS: usize = 15;
 /// zeros (`0` when it is zero), and an optional `.` plus the fraction digits
 /// as given, trailing zeros included, so the source's scale survives. Zero is
 /// never negative.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The digits and the nearest `f64` live behind one shared pointer, so the
+/// type is a single word: that keeps every [`crate::CellValue`] at 24 bytes
+/// rather than 32, which matters for grids holding millions of cells, while
+/// exact decimals themselves stay rare.
+#[derive(Clone)]
 pub struct ExactDecimal {
-    text: Arc<str>,
+    inner: Arc<ExactInner>,
+}
+
+struct ExactInner {
+    text: Box<str>,
     value: f64,
+}
+
+impl PartialEq for ExactDecimal {
+    /// Textual equality of the canonical digits, so the source's scale is
+    /// significant (`1.50 != 1.5`). Use [`ExactDecimal::cmp_exact`] to
+    /// compare numeric values.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.text == other.inner.text
+    }
+}
+
+impl std::fmt::Debug for ExactDecimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExactDecimal")
+            .field("text", &&*self.inner.text)
+            .field("value", &self.inner.value)
+            .finish()
+    }
 }
 
 impl ExactDecimal {
@@ -66,28 +93,31 @@ impl ExactDecimal {
             canonical.push_str(frac);
         }
         let value = canonical.parse::<f64>().ok()?;
-        Some(Self {
-            text: canonical.into(),
-            value,
-        })
+        Some(Self::from_parts(canonical.into_boxed_str(), value))
+    }
+
+    fn from_parts(text: Box<str>, value: f64) -> Self {
+        Self {
+            inner: Arc::new(ExactInner { text, value }),
+        }
     }
 
     /// The canonical digits, e.g. `-12345678901234567890.1200`.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.text
+        &self.inner.text
     }
 
     /// The nearest `f64`. Infinite when the value is beyond `f64` range.
     #[must_use]
     pub fn to_f64(&self) -> f64 {
-        self.value
+        self.inner.value
     }
 
     /// Whether the value is below zero.
     #[must_use]
     pub fn is_negative(&self) -> bool {
-        self.text.starts_with('-')
+        self.inner.text.starts_with('-')
     }
 
     /// Whether converting to `f64` and back would keep every digit.
@@ -155,29 +185,36 @@ impl ExactDecimal {
 
     /// Integer and fraction digits of the magnitude.
     fn parts(&self) -> (&str, &str) {
-        let unsigned = self.text.strip_prefix('-').unwrap_or(&self.text);
+        let text = self.as_str();
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
         unsigned.split_once('.').unwrap_or((unsigned, ""))
     }
 
     fn significant_digits(&self) -> usize {
         let (int_part, frac_part) = self.parts();
-        let digits = format!("{int_part}{frac_part}");
-        digits.trim_matches('0').len()
+        // Leading zeros of the integer part were stripped at parse time
+        // (bar a lone "0"); trim leading zeros of the joined digits and the
+        // trailing zeros of the fraction without building the joined string.
+        let int_sig = int_part.trim_start_matches('0');
+        if int_sig.is_empty() {
+            frac_part.trim_matches('0').len()
+        } else if frac_part.trim_end_matches('0').is_empty() {
+            int_sig.trim_end_matches('0').len()
+        } else {
+            int_sig.len() + frac_part.trim_end_matches('0').len()
+        }
     }
 }
 
 impl From<i64> for ExactDecimal {
     fn from(value: i64) -> Self {
-        Self {
-            text: value.to_string().into(),
-            value: value as f64,
-        }
+        Self::from_parts(value.to_string().into_boxed_str(), value as f64)
     }
 }
 
 impl std::fmt::Display for ExactDecimal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
+        f.write_str(self.as_str())
     }
 }
 
@@ -234,6 +271,27 @@ mod tests {
         assert!(!d("1234567890123456").fits_f64());
         assert!(!d("12345678901234567890123").fits_f64());
         assert!(!d("0.1234567890123456789").fits_f64());
+    }
+
+    #[test]
+    fn cell_values_stay_three_words() {
+        assert_eq!(std::mem::size_of::<ExactDecimal>(), 8);
+        assert_eq!(std::mem::size_of::<crate::CellValue>(), 24);
+    }
+
+    #[test]
+    fn significant_digits_matches_the_joined_digit_count() {
+        for (text, digits) in [
+            ("0", 0),
+            ("0.000", 0),
+            ("100", 1),
+            ("0.0012300", 3),
+            ("120.0340", 6),
+            ("1000000000000000000000", 1),
+            ("-12345.6789", 9),
+        ] {
+            assert_eq!(d(text).significant_digits(), digits, "{text}");
+        }
     }
 
     #[test]

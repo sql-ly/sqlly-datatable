@@ -4,26 +4,168 @@
 //!
 //! Mirrors the flat grid's split: [`PivotPaintData`] is a cheap snapshot
 //! (Arc clones + small copies) taken once per layout pass; the paint
-//! functions are pure consumers of it.
+//! functions are pure consumers of it. Value cells — the bulk of every
+//! frame — are formatted and shaped once and kept in a [`PivotPaintCache`]
+//! across frames, so scrolling, hovering, and selecting only draw.
 
 use crate::config::{ResolvedColumnFormat, TextAlignment};
 use crate::data::CellValue;
 use crate::format::format_cell;
+use crate::fxhash::FxHashMap;
 use crate::grid::paint::{paint_caret, CELL_TEXT_INSET, ICON_SCALE};
 use crate::grid::selection::SortDirection;
 use crate::grid::state::SCROLLBAR_SIZE;
 use crate::grid::theme::GridTheme;
 use crate::pivot::engine::{PivotResult, TOTAL_KEY};
 use crate::pivot::state::{
+    display_group_label, header_height, scrollbar_reservation, visible_row_label, ColRun,
     PivotHitResult, PivotSortKey, PivotState, VisibleCol, VisibleColKind, VisibleRow,
     VisibleRowKind, CHEVRON_SIZE, ROW_INDENT,
 };
 
 use gpui::{
-    point, px, size, App, Bounds, ContentMask, CursorStyle, Hsla, PaintQuad, Pixels, Point,
-    TextAlign, Window,
+    point, px, size, App, Bounds, ContentMask, CursorStyle, Font, Hsla, PaintQuad, Pixels, Point,
+    ShapedLine, TextAlign, Window, WindowTextSystem,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+
+/// Cached cells kept beyond what the last two frames painted. Past this the
+/// cache drops everything not painted recently, so a long scroll through a
+/// wide pivot cannot grow memory without limit.
+const MAX_CACHED_CELLS: usize = 8_192;
+
+/// Everything shared by all cached value cells. When any of it changes,
+/// every entry is rebuilt.
+#[derive(Clone, PartialEq)]
+struct CacheInputs {
+    result_generation: u64,
+    localization_generation: u64,
+    theme: GridTheme,
+    value_fmt: ResolvedColumnFormat,
+    font: Font,
+    font_size: f32,
+    char_width: f32,
+    col_width: f32,
+}
+
+/// One value cell's finished paint: shaped, color-resolved, width-fitted
+/// text and its x offset from the cell's left edge. `None` for an empty
+/// value (or one with no room to show).
+struct CachedCell {
+    last_frame: u64,
+    text: Option<(ShapedLine, f32)>,
+}
+
+/// Value-cell paint retained across frames, keyed by `(row key, column key,
+/// emphasis)`: the key pair names the value, the emphasis bits its weight
+/// and color. Owned by [`PivotState`] and only touched during paint.
+#[derive(Default)]
+pub(crate) struct PivotPaintCache {
+    inputs: Option<CacheInputs>,
+    frame: u64,
+    cells: FxHashMap<(usize, usize, u8), CachedCell>,
+}
+
+impl std::fmt::Debug for PivotPaintCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PivotPaintCache")
+            .field("cells", &self.cells.len())
+            .finish()
+    }
+}
+
+impl PivotPaintCache {
+    /// Start a frame: drop every entry when a shared input changed, and
+    /// trim entries not painted recently once the cache grows large.
+    fn begin_frame(&mut self, data: &PivotPaintData, font: &Font) {
+        let current = self.inputs.as_ref().is_some_and(|i| {
+            i.result_generation == data.result_generation
+                && i.localization_generation == crate::localization::generation()
+                && i.font_size.to_bits() == data.font_size.to_bits()
+                && i.char_width.to_bits() == data.char_width.to_bits()
+                && i.col_width.to_bits() == data.value_col_width.to_bits()
+                && i.font == *font
+                && i.theme == data.theme
+                && i.value_fmt == data.value_fmt
+        });
+        if !current {
+            self.cells.clear();
+            self.inputs = Some(CacheInputs {
+                result_generation: data.result_generation,
+                localization_generation: crate::localization::generation(),
+                theme: data.theme.clone(),
+                value_fmt: data.value_fmt.clone(),
+                font: font.clone(),
+                font_size: data.font_size,
+                char_width: data.char_width,
+                col_width: data.value_col_width,
+            });
+        }
+        self.frame += 1;
+        if self.cells.len() > MAX_CACHED_CELLS {
+            let keep_from = self.frame.saturating_sub(2);
+            self.cells.retain(|_, cell| cell.last_frame >= keep_from);
+        }
+    }
+
+    /// The finished paint for `key`, building it with `build` when missing.
+    fn cell(
+        &mut self,
+        key: (usize, usize, u8),
+        build: impl FnOnce() -> Option<(ShapedLine, f32)>,
+    ) -> Option<&(ShapedLine, f32)> {
+        let frame = self.frame;
+        let entry = self.cells.entry(key).or_insert_with(|| CachedCell {
+            last_frame: frame,
+            text: build(),
+        });
+        entry.last_frame = frame;
+        entry.text.as_ref()
+    }
+}
+
+/// Shape `text` as one line, truncated to `max_w` when given; `None` when
+/// there is nothing to show (empty text, or no room).
+#[allow(clippy::too_many_arguments)]
+fn shape_fitted(
+    text_system: &WindowTextSystem,
+    text: &str,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    max_w: Option<f32>,
+) -> Option<ShapedLine> {
+    if text.is_empty() {
+        return None;
+    }
+    // Group labels come from data: one paintable line.
+    let text: &str = &crate::grid::paint::single_line(text);
+    let run = |t: &str| gpui::TextRun {
+        len: t.len(),
+        color,
+        font: font.clone(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = text_system.shape_line(text.to_owned().into(), font_size, &[run(text)], None);
+    match max_w {
+        Some(mw) if mw <= 0.0 => None,
+        Some(mw) if f32::from(shaped.width) > mw => {
+            let byte_idx = shaped.index_for_x(px(mw)).unwrap_or(0);
+            let truncated = &text[..crate::grid::paint::floor_char_boundary(text, byte_idx)];
+            Some(text_system.shape_line(
+                truncated.to_owned().into(),
+                font_size,
+                &[run(truncated)],
+                None,
+            ))
+        }
+        _ => Some(shaped),
+    }
+}
 
 /// Lightweight snapshot handed to the canvas paint closure.
 #[derive(Clone)]
@@ -38,6 +180,12 @@ pub(crate) struct PivotPaintData {
     pub(crate) row_label_fmts: Vec<(TextAlignment, bool)>,
     /// Per column-axis depth: same, for the column header labels.
     pub(crate) col_label_fmts: Vec<(TextAlignment, bool)>,
+    /// Per header depth, each visible column's merged group run.
+    pub(crate) col_runs: Arc<Vec<Vec<ColRun>>>,
+    /// Identity of `result`'s values and labels (keys the cell cache).
+    pub(crate) result_generation: u64,
+    /// Value-cell paint retained across frames (shared with the state).
+    pub(crate) cache: Rc<RefCell<PivotPaintCache>>,
     pub(crate) selection: Option<(usize, usize, usize, usize)>,
     pub(crate) hover_hit: Option<PivotHitResult>,
     pub(crate) sort: Option<(PivotSortKey, SortDirection)>,
@@ -85,6 +233,9 @@ impl PivotPaintData {
             result: Arc::clone(&s.result),
             visible_rows: Arc::clone(&s.visible_rows),
             visible_cols: Arc::clone(&s.visible_cols),
+            col_runs: Arc::clone(&s.col_runs),
+            result_generation: s.result_generation,
+            cache: Rc::clone(&s.paint_cache),
             theme: s.theme.clone(),
             value_fmt: s.value_fmt.clone(),
             row_label_fmts: s.config.row_fields.iter().map(|&f| label_fmt(f)).collect(),
@@ -118,26 +269,12 @@ impl PivotPaintData {
     }
 
     fn header_height(&self) -> f32 {
-        self.header_levels as f32 * self.header_row_height
+        header_height(self.header_levels, self.header_row_height)
     }
 
-    /// Column-axis node shown at `depth` for visible column `col` (paint-side
-    /// twin of `PivotState::col_ancestor_at`).
-    fn col_ancestor_at(&self, col: usize, depth: usize) -> Option<usize> {
-        let vc = self.visible_cols.get(col)?;
-        if vc.key == TOTAL_KEY {
-            return None;
-        }
-        let mut id = vc.key;
-        let mut d = self.result.col_nodes.get(id)?.depth;
-        if depth > d {
-            return None;
-        }
-        while d > depth {
-            id = self.result.col_nodes[id].parent?;
-            d -= 1;
-        }
-        Some(id)
+    /// The merged group run visible column `col` sits in at `depth`.
+    fn col_run(&self, col: usize, depth: usize) -> Option<ColRun> {
+        self.col_runs.get(depth)?.get(col).copied()
     }
 
     /// Row-node ids along a flat (tabular) leaf row's grouping path, root →
@@ -159,25 +296,18 @@ impl PivotPaintData {
     }
 
     fn row_label(&self, row: &VisibleRow) -> String {
-        match row.kind {
-            VisibleRowKind::GrandTotal => {
-                crate::localization::text("datatable.pivot.totals.grand_total")
-            }
-            _ if row.key == TOTAL_KEY => crate::localization::text("datatable.pivot.totals.total"),
-            _ => self
-                .result
-                .row_nodes
-                .get(row.key)
-                .map(|n| self.display_group_label(&n.label))
-                .unwrap_or_default(),
-        }
+        visible_row_label(&self.result, row, &self.blank_label)
     }
 
     fn display_group_label(&self, label: &str) -> String {
-        if label == self.blank_label && self.blank_label == "(blank)" {
-            crate::localization::text("datatable.pivot.group.blank")
-        } else {
-            label.to_owned()
+        display_group_label(label, &self.blank_label)
+    }
+
+    /// The active row ordering's direction when it sorts by column `key`.
+    fn sorted_by_column(&self, key: usize) -> Option<SortDirection> {
+        match self.sort {
+            Some((PivotSortKey::RowsByColumn(k), dir)) if k == key => Some(dir),
+            _ => None,
         }
     }
 }
@@ -306,47 +436,7 @@ fn paint_pivot_content(
         f.weight = gpui::FontWeight::BOLD;
         f
     };
-    let paint_txt_weighted = |win: &mut Window,
-                              cx: &mut App,
-                              text: &str,
-                              x: f32,
-                              y: f32,
-                              color: Hsla,
-                              max_w: Option<f32>,
-                              bold: bool| {
-        if text.is_empty() {
-            return;
-        }
-        // Group labels come from data: one paintable line.
-        let text: &str = &crate::grid::paint::single_line(text);
-        let mk_run = |t: &str| gpui::TextRun {
-            len: t.len(),
-            color,
-            font: if bold {
-                bold_font.clone()
-            } else {
-                font.clone()
-            },
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped =
-            text_system.shape_line(text.to_owned().into(), font_size, &[mk_run(text)], None);
-        let shaped = match max_w {
-            Some(mw) if mw <= 0.0 => return,
-            Some(mw) if f32::from(shaped.width) > mw => {
-                let byte_idx = shaped.index_for_x(px(mw)).unwrap_or(0);
-                let truncated = &text[..crate::grid::paint::floor_char_boundary(text, byte_idx)];
-                text_system.shape_line(
-                    truncated.to_owned().into(),
-                    font_size,
-                    &[mk_run(truncated)],
-                    None,
-                )
-            }
-            _ => shaped,
-        };
+    let paint_shaped = |win: &mut Window, cx: &mut App, shaped: &ShapedLine, x: f32, y: f32| {
         let _ = shaped.paint(
             Point { x: px(x), y: px(y) },
             line_height,
@@ -355,6 +445,19 @@ fn paint_pivot_content(
             win,
             cx,
         );
+    };
+    let paint_txt_weighted = |win: &mut Window,
+                              cx: &mut App,
+                              text: &str,
+                              x: f32,
+                              y: f32,
+                              color: Hsla,
+                              max_w: Option<f32>,
+                              bold: bool| {
+        let font = if bold { &bold_font } else { &font };
+        if let Some(shaped) = shape_fitted(&text_system, text, font, font_size, color, max_w) {
+            paint_shaped(win, cx, &shaped, x, y);
+        }
     };
     let paint_txt = |win: &mut Window,
                      cx: &mut App,
@@ -393,6 +496,33 @@ fn paint_pivot_content(
                 cx,
             );
         };
+    // A sort target's indicator: the bold accent direction glyph while it
+    // is the active sort, else a muted "-" hint while hovered.
+    let paint_sort_glyph = |win: &mut Window,
+                            cx: &mut App,
+                            sorted: Option<SortDirection>,
+                            hovered: bool,
+                            hint_color: Hsla,
+                            x: f32,
+                            y: f32| {
+        match sorted {
+            Some(dir) => paint_icon(
+                win,
+                cx,
+                if dir == SortDirection::Ascending {
+                    "↑"
+                } else {
+                    "↓"
+                },
+                x,
+                y,
+                theme.sort_indicator,
+                true,
+            ),
+            None if hovered => paint_icon(win, cx, "-", x, y, hint_color, false),
+            None => {}
+        }
+    };
 
     // Base canvas fill pins to the true bounds: while rubber-banding, the
     // strip revealed past the pulled content shows the plain background.
@@ -428,19 +558,10 @@ fn paint_pivot_content(
         return;
     }
 
-    // Scrollbar reservations (mirrors PivotState::scrollbar_reserved).
+    // Scrollbar reservations (same rule as PivotState::scrollbar_reserved).
     let content_w = n_cols as f32 * col_w;
     let content_h = n_rows as f32 * row_h;
-    let rsv_w = if content_h > sh - hdr_h {
-        SCROLLBAR_SIZE
-    } else {
-        0.0
-    };
-    let rsv_h = if content_w > sw - rhw {
-        SCROLLBAR_SIZE
-    } else {
-        0.0
-    };
+    let (rsv_w, rsv_h) = scrollbar_reservation((content_w, content_h), (sw - rhw, sh - hdr_h));
 
     let clip = |x: f32, y: f32, w: f32, h: f32| {
         Some(ContentMask {
@@ -487,6 +608,15 @@ fn paint_pivot_content(
     };
 
     // ---- Data cells --------------------------------------------------------
+    // Shaped value text comes from the cross-frame cache. If it is somehow
+    // already borrowed, fall back to a throwaway cache for this frame.
+    let mut fallback_cache = None;
+    let mut cache_guard = data.cache.try_borrow_mut().ok();
+    let cache: &mut PivotPaintCache = match cache_guard.as_deref_mut() {
+        Some(cache) => cache,
+        None => fallback_cache.insert(PivotPaintCache::default()),
+    };
+    cache.begin_frame(data, &font);
     let cells_clip = clip(ox + rhw, oy + hdr_h, sw - rhw - rsv_w, sh - hdr_h - rsv_h);
     window.with_content_mask(cells_clip, |window| {
         for r in first_row..last_row {
@@ -504,18 +634,24 @@ fn paint_pivot_content(
                     fill_quad(window, x, y, col_w, row_h, theme.selection_bg);
                 }
                 if show_values {
-                    let cell = data.result.value(vr.key, vc.key);
-                    if !matches!(cell, CellValue::None) {
+                    let emphasized = matches!(
+                        vr.kind,
+                        VisibleRowKind::GrandTotal | VisibleRowKind::GroupHeader { .. }
+                    ) || matches!(
+                        vc.kind,
+                        VisibleColKind::GrandTotal
+                            | VisibleColKind::Subtotal
+                            | VisibleColKind::Collapsed
+                    );
+                    let bold = matches!(vr.kind, VisibleRowKind::GrandTotal)
+                        || matches!(vc.kind, VisibleColKind::GrandTotal);
+                    let style = u8::from(emphasized) | (u8::from(bold) << 1);
+                    let painted = cache.cell((vr.key, vc.key, style), || {
+                        let cell = data.result.value(vr.key, vc.key);
+                        if matches!(cell, CellValue::None) {
+                            return None;
+                        }
                         let (text, is_neg) = format_cell(cell, &data.value_fmt);
-                        let emphasized = matches!(
-                            vr.kind,
-                            VisibleRowKind::GrandTotal | VisibleRowKind::GroupHeader { .. }
-                        ) || matches!(
-                            vc.kind,
-                            VisibleColKind::GrandTotal
-                                | VisibleColKind::Subtotal
-                                | VisibleColKind::Collapsed
-                        );
                         let color = if is_neg && data.value_fmt.number.show_negative_red {
                             theme.negative_fg
                         } else if emphasized {
@@ -523,29 +659,28 @@ fn paint_pivot_content(
                         } else {
                             theme.text_fg
                         };
-                        let bold = matches!(vr.kind, VisibleRowKind::GrandTotal)
-                            || matches!(vc.kind, VisibleColKind::GrandTotal);
                         let text_w = text_w_approx(&text, cw);
                         // Clamp into the cell so oversized values truncate
                         // instead of bleeding into the neighboring column.
-                        let tx = match data.value_fmt.alignment() {
-                            crate::config::TextAlignment::Left => x + CELL_TEXT_INSET,
-                            crate::config::TextAlignment::Center => x + (col_w - text_w) * 0.5,
-                            crate::config::TextAlignment::Right => {
-                                x + col_w - text_w - CELL_TEXT_INSET
-                            }
+                        let dx = match data.value_fmt.alignment() {
+                            TextAlignment::Left => CELL_TEXT_INSET,
+                            TextAlignment::Center => (col_w - text_w) * 0.5,
+                            TextAlignment::Right => col_w - text_w - CELL_TEXT_INSET,
                         }
-                        .max(x + 4.0);
-                        paint_txt_weighted(
-                            window,
-                            cx,
+                        .max(4.0);
+                        let font = if bold { &bold_font } else { &font };
+                        shape_fitted(
+                            &text_system,
                             &text,
-                            tx,
-                            y + (row_h - fs) * 0.5,
+                            font,
+                            font_size,
                             color,
-                            Some(x + col_w - 4.0 - tx),
-                            bold,
-                        );
+                            Some(col_w - 4.0 - dx),
+                        )
+                        .map(|shaped| (shaped, dx))
+                    });
+                    if let Some((shaped, dx)) = painted {
+                        paint_shaped(window, cx, shaped, x + dx, y + (row_h - fs) * 0.5);
                     }
                 }
                 fill_quad(window, x + col_w - 1.0, y, 1.0, row_h, theme.grid_line);
@@ -563,6 +698,7 @@ fn paint_pivot_content(
             );
         }
     });
+    drop(cache_guard);
 
     // ---- Row header column -------------------------------------------------
     let row_hdr_clip = clip(ox, oy + hdr_h, rhw, sh - hdr_h - rsv_h);
@@ -692,18 +828,14 @@ fn paint_pivot_content(
         // accent direction glyph as the other sort targets.
         if let Some((PivotSortKey::ColLabel, dir)) = data.sort {
             let names_w = text_w_approx(&names, cw).min(sw - rhw - 16.0);
-            paint_icon(
+            paint_sort_glyph(
                 window,
                 cx,
-                if dir == SortDirection::Ascending {
-                    "↑"
-                } else {
-                    "↓"
-                },
+                Some(dir),
+                false,
+                theme.header_fg,
                 ox + rhw + 8.0 + names_w + 6.0,
                 caption_y - fs * (ICON_SCALE - 1.0) * 0.5,
-                theme.sort_indicator,
-                true,
             );
         }
     }
@@ -748,35 +880,19 @@ fn paint_pivot_content(
                             Some(col_w - 8.0 - cw * ICON_SCALE),
                             true,
                         );
-                        let sorted = match data.sort {
-                            Some((PivotSortKey::RowsByColumn(k), dir)) if k == vc.key => Some(dir),
-                            _ => None,
-                        };
                         let hovered = matches!(
                             data.hover_hit,
                             Some(PivotHitResult::ColHeader { col: hc, .. }) if hc == c
                         );
-                        let gx = x + col_w - cw * ICON_SCALE - 6.0;
-                        let gy = ly + (hdr_row_h - fs * ICON_SCALE) * 0.5;
-                        match sorted {
-                            Some(dir) => paint_icon(
-                                window,
-                                cx,
-                                if dir == SortDirection::Ascending {
-                                    "↑"
-                                } else {
-                                    "↓"
-                                },
-                                gx,
-                                gy,
-                                theme.sort_indicator,
-                                true,
-                            ),
-                            None if hovered => {
-                                paint_icon(window, cx, "-", gx, gy, theme.pivot_total_fg, false);
-                            }
-                            None => {}
-                        }
+                        paint_sort_glyph(
+                            window,
+                            cx,
+                            data.sorted_by_column(vc.key),
+                            hovered,
+                            theme.pivot_total_fg,
+                            x + col_w - cw * ICON_SCALE - 6.0,
+                            ly + (hdr_row_h - fs * ICON_SCALE) * 0.5,
+                        );
                         fill_quad(window, x, ly, 1.0, hdr_h - hdr_row_h, theme.grid_line);
                     }
                     c += 1;
@@ -796,41 +912,28 @@ fn paint_pivot_content(
                         theme.header_fg,
                         Some(col_w - 8.0 - cw * ICON_SCALE),
                     );
-                    let sorted = match data.sort {
-                        Some((PivotSortKey::RowsByColumn(k), dir)) if k == vc.key => Some(dir),
-                        _ => None,
-                    };
                     let hovered = matches!(
                         data.hover_hit,
                         Some(PivotHitResult::ColHeader { level: hl, col: hc })
                             if hl == level && hc == c
                     );
-                    let gx = x + col_w - cw * ICON_SCALE - 6.0;
-                    let gy = ly + (hdr_row_h - fs * ICON_SCALE) * 0.5;
-                    match sorted {
-                        Some(dir) => paint_icon(
-                            window,
-                            cx,
-                            if dir == SortDirection::Ascending {
-                                "↑"
-                            } else {
-                                "↓"
-                            },
-                            gx,
-                            gy,
-                            theme.sort_indicator,
-                            true,
-                        ),
-                        None if hovered => {
-                            paint_icon(window, cx, "-", gx, gy, theme.header_fg, false);
-                        }
-                        None => {}
-                    }
+                    paint_sort_glyph(
+                        window,
+                        cx,
+                        data.sorted_by_column(vc.key),
+                        hovered,
+                        theme.header_fg,
+                        x + col_w - cw * ICON_SCALE - 6.0,
+                        ly + (hdr_row_h - fs * ICON_SCALE) * 0.5,
+                    );
                     c += 1;
                     continue;
                 }
 
-                let Some(node) = data.col_ancestor_at(c, depth) else {
+                let Some((node, run)) = data
+                    .col_run(c, depth)
+                    .and_then(|run| run.node.map(|node| (node, run)))
+                else {
                     // No ancestor at this depth: below a collapsed group or a
                     // subtotal column. Label subtotal columns "Total" at the
                     // innermost level.
@@ -847,52 +950,30 @@ fn paint_pivot_content(
                             theme.pivot_total_fg,
                             None,
                         );
-                        let sorted = match data.sort {
-                            Some((PivotSortKey::RowsByColumn(k), dir)) if k == vc.key => Some(dir),
-                            _ => None,
-                        };
                         let hovered = matches!(
                             data.hover_hit,
                             Some(PivotHitResult::ColHeader { level: hl, col: hc })
                                 if hl == level && hc == c
                         );
-                        let gx = x + col_w - cw * ICON_SCALE - 6.0;
-                        let gy = ly + (hdr_row_h - fs * ICON_SCALE) * 0.5;
-                        match sorted {
-                            Some(dir) => paint_icon(
-                                window,
-                                cx,
-                                if dir == SortDirection::Ascending {
-                                    "↑"
-                                } else {
-                                    "↓"
-                                },
-                                gx,
-                                gy,
-                                theme.sort_indicator,
-                                true,
-                            ),
-                            None if hovered => {
-                                paint_icon(window, cx, "-", gx, gy, theme.pivot_total_fg, false);
-                            }
-                            None => {}
-                        }
+                        paint_sort_glyph(
+                            window,
+                            cx,
+                            data.sorted_by_column(vc.key),
+                            hovered,
+                            theme.pivot_total_fg,
+                            x + col_w - cw * ICON_SCALE - 6.0,
+                            ly + (hdr_row_h - fs * ICON_SCALE) * 0.5,
+                        );
                     }
                     c += 1;
                     continue;
                 };
 
-                // Merge the run of columns sharing this ancestor. The run may
-                // start left of the visible range; anchor the label at the
-                // true start so it doesn't jump while scrolling.
-                let mut run_end = c + 1;
-                while run_end < n_cols && data.col_ancestor_at(run_end, depth) == Some(node) {
-                    run_end += 1;
-                }
-                let mut run_start = c;
-                while run_start > 0 && data.col_ancestor_at(run_start - 1, depth) == Some(node) {
-                    run_start -= 1;
-                }
+                // The merged run of columns sharing this ancestor (precomputed
+                // with the visible columns). It may start left of the visible
+                // range; anchor the label at the true start so it doesn't jump
+                // while scrolling.
+                let (run_start, run_end) = (run.start, run.end);
                 let span_x = ox + rhw + run_start as f32 * col_w - sx;
                 let span_w = (run_end - run_start) as f32 * col_w;
 
@@ -958,36 +1039,20 @@ fn paint_pivot_content(
                         Some(span_x + span_w - lx - 4.0 - reserve),
                     );
                     if sortable {
-                        let sorted = match data.sort {
-                            Some((PivotSortKey::RowsByColumn(k), dir)) if k == vc.key => Some(dir),
-                            _ => None,
-                        };
                         let hovered = matches!(
                             data.hover_hit,
                             Some(PivotHitResult::ColHeader { level: hl, col: hc })
                                 if hl == level && hc >= run_start && hc < run_end
                         );
-                        let gx = span_x + span_w - cw * ICON_SCALE - 6.0;
-                        let gy = ly + (hdr_row_h - fs * ICON_SCALE) * 0.5;
-                        match sorted {
-                            Some(dir) => paint_icon(
-                                window,
-                                cx,
-                                if dir == SortDirection::Ascending {
-                                    "↑"
-                                } else {
-                                    "↓"
-                                },
-                                gx,
-                                gy,
-                                theme.sort_indicator,
-                                true,
-                            ),
-                            None if hovered => {
-                                paint_icon(window, cx, "-", gx, gy, theme.header_fg, false);
-                            }
-                            None => {}
-                        }
+                        paint_sort_glyph(
+                            window,
+                            cx,
+                            data.sorted_by_column(vc.key),
+                            hovered,
+                            theme.header_fg,
+                            span_x + span_w - cw * ICON_SCALE - 6.0,
+                            ly + (hdr_row_h - fs * ICON_SCALE) * 0.5,
+                        );
                     }
                 }
                 fill_quad(window, span_x, ly, 1.0, hdr_row_h, theme.grid_line);
@@ -1084,28 +1149,15 @@ fn paint_pivot_content(
             Some((PivotSortKey::RowLabel, dir)) => Some(dir),
             _ => None,
         };
-        let hovered = matches!(data.hover_hit, Some(PivotHitResult::Corner));
-        let gx = ox + rhw - cw * ICON_SCALE - 8.0;
-        let ny = ny - fs * (ICON_SCALE - 1.0) * 0.5;
-        match sorted {
-            Some(dir) => paint_icon(
-                window,
-                cx,
-                if dir == SortDirection::Ascending {
-                    "↑"
-                } else {
-                    "↓"
-                },
-                gx,
-                ny,
-                theme.sort_indicator,
-                true,
-            ),
-            None if hovered => {
-                paint_icon(window, cx, "-", gx, ny, theme.header_fg, false);
-            }
-            None => {}
-        }
+        paint_sort_glyph(
+            window,
+            cx,
+            sorted,
+            matches!(data.hover_hit, Some(PivotHitResult::Corner)),
+            theme.header_fg,
+            ox + rhw - cw * ICON_SCALE - 8.0,
+            ny - fs * (ICON_SCALE - 1.0) * 0.5,
+        );
     }
 
     // Frame lines.
