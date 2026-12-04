@@ -325,3 +325,90 @@ fn context_menu_requests_follow_appended_rows(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(*capture.0.lock().unwrap(), vec![0, 1, 2, 3]);
 }
+
+#[gpui::test]
+fn small_copies_are_immediate_and_large_ones_build_in_slices(cx: &mut TestAppContext) {
+    cx.update(sqlly_datatable::init);
+    let (view, cx) =
+        cx.add_window_view(|_window, cx| SqllyDataTable::builder(numbers(60_000)).build(cx));
+    cx.run_until_parked();
+
+    // Small: a 2 x 2 range, written to the clipboard before the call returns.
+    view.update(cx, |table, cx| {
+        table.state.update(cx, |s, cx| {
+            s.selection = Selection::CellRange(0, 0, 1, 1);
+            s.copy_selection(true, cx);
+        });
+    });
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard");
+    assert_eq!(text, "label\tn\nrow 0\t0.00\nrow 1\t1.00\n");
+
+    // Large: every row of both columns (120,000 cells) through the
+    // interactive path. It shows the busy overlay and lands later.
+    view.update(cx, |table, cx| {
+        table.state.update(cx, |s, _cx| {
+            s.selection = Selection::CellRange(0, 0, 59_999, 1);
+            // The default copy binding drives the sliced path.
+            let ks = Keystroke {
+                key: "c".into(),
+                modifiers: gpui::Modifiers {
+                    platform: true,
+                    ..gpui::Modifiers::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                s.config.key_bindings.copy.matches(&ks),
+                "cmd-c is the copy binding"
+            );
+        });
+    });
+    let focus = view.update(cx, |table, cx| table.state.read(cx).focus_handle.clone());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.simulate_keystrokes("cmd-c");
+    view.update(cx, |table, cx| {
+        assert!(
+            table.state.read(cx).is_busy(),
+            "a large copy shows progress"
+        );
+    });
+    for _ in 0..50 {
+        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    view.update(cx, |table, cx| {
+        assert!(!table.state.read(cx).is_busy(), "the copy finished");
+    });
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 60_000);
+    assert_eq!(lines[0], "row 0\t0.00");
+    assert_eq!(lines[59_999], "row 59999\t59,999.00");
+}
+
+#[gpui::test]
+fn column_copy_follows_the_display_order(cx: &mut TestAppContext) {
+    use sqlly_datatable::{MenuAction, SortDirection};
+    cx.update(sqlly_datatable::init);
+    let (view, cx) =
+        cx.add_window_view(|_window, cx| SqllyDataTable::builder(numbers(3)).build(cx));
+    cx.run_until_parked();
+    view.update(cx, |table, cx| {
+        table.state.update(cx, |s, cx| {
+            s.sort = Some((1, SortDirection::Descending));
+            s.recompute();
+            s.execute_action(MenuAction::CopyColumnWithHeaders, 0, cx);
+        });
+    });
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("clipboard");
+    assert_eq!(text, "label\nrow 2\nrow 1\nrow 0\n");
+}

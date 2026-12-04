@@ -5,6 +5,17 @@ All notable changes to `sqlly-datatable` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [13.1.0] - 2026-12-04
+
+### Added
+- `SqllyDataTable::sync_chart_source`, the chart counterpart of `sync_pivot_source`: hands the chart the grid's current rows. Call it before reading `ChartState::data` (or `is_chartable`, `series_count`, ...) of a chart the user hasn't opened.
+- `PivotState::source_row_count`.
+- A LICENSE file (MIT, as `Cargo.toml` already declared).
+
+### Changed
+- **The pivot and chart tabs copy the rows only when they need them.** A chart gets the grid's rows the first time its tab is shown (or `sync_chart_source` runs), and a pivot without a layout the first time its tab is shown; a pivot built with a layout still gets them up front, so a host can read its result without showing it. `enable_pivot` and `enable_chart` sync first. A 50,000-row grid with both tabs set up (SQLly's setup) holds 12.1 MB instead of 20.6 MB until one of them is opened (24.5 MB in 12.x).
+- **Large copies no longer block the window.** Copying a selection or a whole column of more than 50,000 cells with the keyboard or the context menu formats the text in slices between frames, behind the busy overlay with a progress bar, and writes the clipboard when done; the rows and columns are captured when the copy starts, and the copy is abandoned if the rows are replaced (row-window paging) meanwhile. `GridState::copy_selection` itself still copies at once.
+
 ## [13.0.2] - 2026-12-04
 
 ### Changed

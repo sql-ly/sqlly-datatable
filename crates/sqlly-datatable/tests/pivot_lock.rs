@@ -36,6 +36,7 @@ fn animations_flag_threads_from_config_into_pivot(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn locked_pivot_stays_visible_but_rejects_activation(cx: &mut TestAppContext) {
+    cx.update(sqlly_datatable::init);
     let (view, cx) = cx.add_window_view(|_window, cx| {
         let data = GridData::new(vec![], vec![]).expect("empty grid");
         SqllyDataTable::builder(data)
@@ -59,6 +60,7 @@ fn locked_pivot_stays_visible_but_rejects_activation(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pivot_sidebar_layout_is_configurable(cx: &mut TestAppContext) {
+    cx.update(sqlly_datatable::init);
     let (view, cx) = cx.add_window_view(|_window, cx| {
         let data = GridData::new(vec![], vec![]).expect("empty grid");
         SqllyDataTable::builder(data)

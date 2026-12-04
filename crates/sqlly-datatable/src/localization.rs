@@ -92,6 +92,7 @@ fn replace_placeholders(mut template: String, args: &[(&str, &str)]) -> String {
 /// Every crate-owned message and its standalone English default.
 pub const ENGLISH_DEFAULTS: &[(&str, &str)] = &[
     ("datatable.grid.context_menu.select_column", "Select column"),
+    ("datatable.grid.busy.copying", "Copying…"),
     ("datatable.grid.context_menu.copy_column", "Copy column"),
     (
         "datatable.grid.context_menu.copy_column_with_headers",

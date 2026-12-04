@@ -9,10 +9,13 @@ pub(super) fn build_chart_parts(
     save_config_handler: Option<ChartSaveConfigHandler>,
     cx: &mut App,
 ) -> ChartParts {
+    // The chart gets the rows the first time it is shown (or synced): until
+    // then it holds none, so a grid whose chart tab is never opened keeps no
+    // second copy of its data. See `SqllyDataTable::sync_chart_source`.
     let (columns, rows, theme, animations, font_size) = grid_state.update(cx, |s, _| {
         (
             s.data.columns.clone(),
-            s.rows_snapshot(),
+            Arc::new(Vec::new()),
             s.theme.clone(),
             s.config.animations,
             s.font_size,
@@ -43,11 +46,20 @@ pub(super) fn build_pivot_parts(
     column_width: f32,
     cx: &mut App,
 ) -> PivotParts {
+    // A pivot with a layout gets the rows now, so a host can read its result
+    // (an export, say) without ever showing the tab. One without a layout has
+    // nothing to compute yet: it gets the rows when it is first shown or
+    // synced (see `SqllyDataTable::sync_pivot_source`).
+    let eager = config.is_ready();
     let (columns, rows, formats, key_bindings, theme, animations) =
         grid_state.update(cx, |s, _| {
             (
                 s.data.columns.clone(),
-                s.rows_snapshot(),
+                if eager {
+                    s.rows_snapshot()
+                } else {
+                    Arc::new(Vec::new())
+                },
                 s.resolved_formats.as_ref().clone(),
                 s.config.key_bindings.clone(),
                 s.theme.clone(),

@@ -766,6 +766,14 @@ impl PivotState {
         self.recompute_in_background();
     }
 
+    /// How many in-memory source rows the pivot holds. Zero for a pivot
+    /// that hasn't been shown or synced yet, and for one reading a
+    /// [`RowSource`].
+    #[must_use]
+    pub fn source_row_count(&self) -> usize {
+        self.source_rows.len()
+    }
+
     /// `true` when `rows` is a different snapshot than the current source.
     #[must_use]
     pub fn source_differs(&self, rows: &Arc<Vec<Vec<CellValue>>>) -> bool {

@@ -319,4 +319,4 @@ to package the binary as `SqllyDataTableSample.app`.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

@@ -516,7 +516,7 @@ impl SqllyDataTable {
             if self.chart.is_none() || self.chart_locked {
                 return;
             }
-            self.sync_chart_source(cx);
+            self.sync_chart_source_with(true, cx);
         }
         self.active_tab = tab;
     }
@@ -525,6 +525,10 @@ impl SqllyDataTable {
     /// already enabled, the existing pivot state is reconfigured instead
     /// (collapse/sort/filter state is preserved).
     pub fn enable_pivot(&mut self, config: PivotConfig, cx: &mut App) {
+        if self.pivot.is_some() {
+            // The pivot may not hold the rows yet (see `build_pivot_parts`).
+            self.sync_pivot_source(cx);
+        }
         if let Some(parts) = &self.pivot {
             parts.state.update(cx, |s, cx| {
                 s.config = config;
@@ -862,6 +866,10 @@ impl SqllyDataTable {
     /// already enabled, the existing chart state is reconfigured instead
     /// (legend visibility is preserved).
     pub fn enable_chart(&mut self, config: ChartConfig, cx: &mut App) {
+        if self.chart.is_some() {
+            // The chart may not hold the rows yet (see `build_chart_parts`).
+            self.sync_chart_source(cx);
+        }
         if let Some(parts) = &self.chart {
             parts.state.update(cx, |s, cx| {
                 s.set_config(config);
@@ -913,9 +921,18 @@ impl SqllyDataTable {
         }
     }
 
-    /// Push the grid's current data snapshot into the chart state when it
-    /// changed (O(1) compare via Arc identity).
-    fn sync_chart_source(&self, cx: &mut App) {
+    /// Push the grid's current rows into the chart when they changed (an
+    /// O(1) identity check when nothing did). The chart tab does this when it
+    /// is shown; a chart that has never been shown holds no rows, so call
+    /// this before reading [`ChartState::data`] of a chart the user hasn't
+    /// opened (an export, for one). Extraction runs inline.
+    pub fn sync_chart_source(&self, cx: &mut App) {
+        self.sync_chart_source_with(false, cx);
+    }
+
+    /// [`Self::sync_chart_source`]; `background` lets a large source extract
+    /// off the UI thread (used while the Chart tab is on screen).
+    fn sync_chart_source_with(&self, background: bool, cx: &mut App) {
         let Some(parts) = &self.chart else {
             return;
         };
@@ -926,11 +943,13 @@ impl SqllyDataTable {
         let Some((columns, rows)) = self.current_rows_snapshot(&current, cx) else {
             return;
         };
-        // Runs while the chart is on screen (tab switch, render): a large
-        // source extracts in the background rather than stalling the UI.
         parts.state.update(cx, |cs, cx| {
             if cs.source_differs(&rows) {
-                cs.set_source_in_background(columns, rows);
+                if background {
+                    cs.set_source_in_background(columns, rows);
+                } else {
+                    cs.set_source(columns, rows);
+                }
                 cx.notify();
             }
         });
@@ -969,7 +988,7 @@ impl SqllyDataTable {
         if self.active_tab != before {
             match self.active_tab {
                 GridTab::Pivot => self.sync_pivot_source_with(true, cx),
-                GridTab::Chart => self.sync_chart_source(cx),
+                GridTab::Chart => self.sync_chart_source_with(true, cx),
                 GridTab::Grid => {}
             }
         }
@@ -1280,7 +1299,7 @@ impl Render for SqllyDataTable {
         if !self.is_default_tab_layout() {
             match self.active_tab {
                 GridTab::Pivot if !self.pivot_locked => self.sync_pivot_source_with(true, cx),
-                GridTab::Chart if !self.chart_locked => self.sync_chart_source(cx),
+                GridTab::Chart if !self.chart_locked => self.sync_chart_source_with(true, cx),
                 _ => {}
             }
         }
@@ -2348,9 +2367,9 @@ impl SqllyDataTable {
                     if kb.select_all.matches(ks) {
                         s.select_all();
                     } else if kb.copy.matches(ks) {
-                        s.copy_selection(false, cx);
+                        s.copy_selection_in_slices(false, cx);
                     } else if kb.copy_with_headers.matches(ks) {
-                        s.copy_selection(true, cx);
+                        s.copy_selection_in_slices(true, cx);
                     } else if kb.page_up.matches(ks) {
                         s.page_up();
                     } else if kb.page_down.matches(ks) {

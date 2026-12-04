@@ -479,6 +479,10 @@ pub struct GridState {
     /// loading overlay. Set by [`GridState::spawn_background`] /
     /// [`GridState::set_busy`]; cleared on completion.
     pub(crate) busy: Option<BusyState>,
+    /// Bumped when the resident rows are replaced wholesale (row-window
+    /// paging), so a long clipboard copy in progress knows its row indices
+    /// no longer mean the same rows. Appends don't bump it.
+    pub(crate) rows_epoch: u64,
     /// Grid-wide value search (see [`crate::grid::search`]). Empty query means
     /// no search is active. Matches are `(display_row, col)` pairs over the
     /// currently resident/visible rows, highlighted by the paint layer.
@@ -627,6 +631,7 @@ impl GridState {
             column_meta,
             self_weak: None,
             busy: None,
+            rows_epoch: 0,
             search: SearchState::default(),
             filter_apply_due: None,
             filter_edit_count: 0,
@@ -851,6 +856,7 @@ impl GridState {
         self.data.rows = rows;
         self.rows_changed();
         self.paint_generation += 1;
+        self.rows_epoch += 1;
         self.window = Some(RowWindow { total_rows, offset });
         self.rebuild_display_rows();
         // Windowed paging replaces the resident rows wholesale; the

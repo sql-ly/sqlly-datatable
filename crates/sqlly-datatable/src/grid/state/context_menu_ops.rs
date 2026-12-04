@@ -396,17 +396,8 @@ impl GridState {
             MenuAction::SelectColumn => {
                 self.selection = Selection::Column(col);
             }
-            MenuAction::CopyColumn => {
-                let text = self.column_text(col);
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            }
-            MenuAction::CopyColumnWithHeaders => {
-                let mut text = String::new();
-                text.push_str(&self.data.columns[col].name);
-                text.push('\n');
-                text.push_str(&self.column_text(col));
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            }
+            MenuAction::CopyColumn => self.copy_column_in_slices(col, false, cx),
+            MenuAction::CopyColumnWithHeaders => self.copy_column_in_slices(col, true, cx),
             MenuAction::SortAscending => {
                 self.sort = Some((col, SortDirection::Ascending));
                 self.recompute();

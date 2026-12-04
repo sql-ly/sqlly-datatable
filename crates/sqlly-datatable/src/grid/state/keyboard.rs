@@ -3,19 +3,6 @@
 use super::*;
 
 impl GridState {
-    pub(super) fn column_text(&self, col: usize) -> String {
-        let mut text = String::new();
-        let fmt = &self.resolved_formats[col];
-        let mut cell_text = String::new();
-        for &row_idx in self.display_indices.iter() {
-            let cell = &self.data.rows[row_idx][col];
-            crate::format::format_cell_into(cell, fmt, &mut cell_text);
-            text.push_str(&cell_text);
-            text.push('\n');
-        }
-        text
-    }
-
     pub fn select_all(&mut self) {
         let nrows = self.display_row_count();
         let ncols = self.data.columns.len();
@@ -102,44 +89,142 @@ impl GridState {
     }
 
     pub fn copy_selection(&self, with_headers: bool, cx: &mut App) {
-        let Some((raw_r1, raw_c1, raw_r2, raw_c2)) = self.selection.normalized_bounds() else {
+        if let Some(mut job) = self.selection_copy_job(with_headers) {
+            self.run_copy_job_inline(&mut job);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(job.text));
+        }
+    }
+
+    /// [`Self::copy_selection`] for interactive use: a selection of more than
+    /// [`COPY_INLINE_CELLS`] cells is formatted in slices between frames,
+    /// with the busy overlay showing progress, so the window keeps drawing
+    /// while a large copy is built. Smaller copies happen at once.
+    pub(crate) fn copy_selection_in_slices(&mut self, with_headers: bool, cx: &mut App) {
+        if let Some(job) = self.selection_copy_job(with_headers) {
+            self.start_copy_job(job, cx);
+        }
+    }
+
+    /// Copy one whole column (in display order), optionally under its name.
+    pub(crate) fn copy_column_in_slices(&mut self, col: usize, with_header: bool, cx: &mut App) {
+        let Some(column) = self.data.columns.get(col) else {
             return;
         };
+        let header = with_header.then(|| column.name.clone());
+        let rows = self.display_indices.iter().copied().collect();
+        let job = ClipboardJob::new(header, rows, vec![col], self.rows_epoch);
+        self.start_copy_job(job, cx);
+    }
+
+    /// The rows and columns a selection copy covers, captured now.
+    fn selection_copy_job(&self, with_headers: bool) -> Option<ClipboardJob> {
+        let (raw_r1, raw_c1, raw_r2, raw_c2) = self.selection.normalized_bounds()?;
         if self.display_row_count() == 0 || self.data.columns.is_empty() {
-            return;
+            return None;
         }
         let last_row = self.display_row_count() - 1;
         let last_col = self.data.columns.len() - 1;
-        let r1 = raw_r1.min(last_row);
-        let r2 = raw_r2.min(last_row);
-        let c1 = raw_c1.min(last_col);
-        let c2 = raw_c2.min(last_col);
-        let mut text = String::new();
-        if with_headers {
-            for (i, column) in self.data.columns[c1..=c2].iter().enumerate() {
-                if i > 0 {
-                    text.push('\t');
-                }
-                text.push_str(&column.name);
-            }
-            text.push('\n');
+        let (r1, r2) = (raw_r1.min(last_row), raw_r2.min(last_row));
+        let (c1, c2) = (raw_c1.min(last_col), raw_c2.min(last_col));
+        let header = with_headers.then(|| {
+            self.data.columns[c1..=c2]
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\t")
+        });
+        let rows = (r1..=r2)
+            .filter_map(|dr| self.resident_row_for_display(dr))
+            .collect();
+        Some(ClipboardJob::new(
+            header,
+            rows,
+            (c1..=c2).collect(),
+            self.rows_epoch,
+        ))
+    }
+
+    fn run_copy_job_inline(&self, job: &mut ClipboardJob) {
+        while !job.is_done() {
+            self.copy_job_step(job, usize::MAX);
         }
-        let mut cell_text = String::new();
-        for dr in r1..=r2 {
-            let Some(row_idx) = self.resident_row_for_display(dr) else {
-                continue;
-            };
-            for c in c1..=c2 {
-                if c > c1 {
-                    text.push('\t');
+    }
+
+    /// Format up to `cells` more cells of `job`.
+    fn copy_job_step(&self, job: &mut ClipboardJob, cells: usize) {
+        let per_row = job.cols.len().max(1);
+        let rows = (cells / per_row).max(1);
+        let end = job.next_row.saturating_add(rows).min(job.rows.len());
+        for &row_idx in &job.rows[job.next_row..end] {
+            if let Some(row) = self.data.rows.get(row_idx) {
+                for (i, &c) in job.cols.iter().enumerate() {
+                    if i > 0 {
+                        job.text.push('\t');
+                    }
+                    if let (Some(cell), Some(fmt)) = (row.get(c), self.resolved_formats.get(c)) {
+                        crate::format::format_cell_into(cell, fmt, &mut job.cell);
+                        job.text.push_str(&job.cell);
+                    }
                 }
-                let cell = &self.data.rows[row_idx][c];
-                crate::format::format_cell_into(cell, &self.resolved_formats[c], &mut cell_text);
-                text.push_str(&cell_text);
             }
-            text.push('\n');
+            job.text.push('\n');
         }
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        job.next_row = end;
+    }
+
+    /// Run `job` at once when it is small (or there is no entity to resume
+    /// on), else in slices on the foreground executor.
+    fn start_copy_job(&mut self, mut job: ClipboardJob, cx: &mut App) {
+        let weak = match &self.self_weak {
+            Some(weak) if job.cell_count() > COPY_INLINE_CELLS => weak.clone(),
+            _ => {
+                self.run_copy_job_inline(&mut job);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(job.text));
+                return;
+            }
+        };
+        self.busy = Some(BusyState {
+            label: crate::localization::text("datatable.grid.busy.copying"),
+            progress: Some(0.0),
+        });
+        cx.spawn(async move |cx| {
+            loop {
+                // Yield so the window can draw a frame between slices.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1))
+                    .await;
+                let step = weak.update(cx, |s, cx| {
+                    if s.rows_epoch != job.epoch {
+                        // The rows were replaced under the copy; abandon it
+                        // rather than copy rows the user didn't select.
+                        s.busy = None;
+                        cx.notify();
+                        return None;
+                    }
+                    s.copy_job_step(&mut job, COPY_SLICE_CELLS);
+                    if job.is_done() {
+                        s.busy = None;
+                        cx.notify();
+                        return Some(true);
+                    }
+                    s.set_busy_progress(job.progress());
+                    cx.notify();
+                    Some(false)
+                });
+                match step {
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
+                        let text = std::mem::take(&mut job.text);
+                        cx.update(|cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        });
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn page_up(&mut self) {
@@ -479,5 +564,57 @@ pub(super) fn keystroke_to_char(k: &Keystroke) -> Option<char> {
         }
     } else {
         None
+    }
+}
+
+/// Copies of at most this many cells are built at once; larger ones in
+/// slices between frames.
+pub(crate) const COPY_INLINE_CELLS: usize = 50_000;
+
+/// Cells formatted per slice of a large copy (a few milliseconds of work).
+const COPY_SLICE_CELLS: usize = 25_000;
+
+/// A clipboard copy in progress: the rows and columns it covers (captured
+/// when it started) and the text built so far.
+pub(crate) struct ClipboardJob {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    next_row: usize,
+    text: String,
+    cell: String,
+    epoch: u64,
+}
+
+impl ClipboardJob {
+    fn new(header: Option<String>, rows: Vec<usize>, cols: Vec<usize>, epoch: u64) -> Self {
+        let mut text = String::new();
+        if let Some(header) = header {
+            text.push_str(&header);
+            text.push('\n');
+        }
+        Self {
+            rows,
+            cols,
+            next_row: 0,
+            text,
+            cell: String::new(),
+            epoch,
+        }
+    }
+
+    fn cell_count(&self) -> usize {
+        self.rows.len().saturating_mul(self.cols.len())
+    }
+
+    fn is_done(&self) -> bool {
+        self.next_row >= self.rows.len()
+    }
+
+    fn progress(&self) -> f32 {
+        if self.rows.is_empty() {
+            1.0
+        } else {
+            self.next_row as f32 / self.rows.len() as f32
+        }
     }
 }
