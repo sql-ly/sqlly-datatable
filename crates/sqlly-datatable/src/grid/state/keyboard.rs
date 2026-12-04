@@ -116,11 +116,11 @@ impl GridState {
         let c2 = raw_c2.min(last_col);
         let mut text = String::new();
         if with_headers {
-            for c in c1..=c2 {
-                if c > c1 {
+            for (i, column) in self.data.columns[c1..=c2].iter().enumerate() {
+                if i > 0 {
                     text.push('\t');
                 }
-                text.push_str(&self.data.columns[c].name);
+                text.push_str(&column.name);
             }
             text.push('\n');
         }
