@@ -15,7 +15,7 @@ Given that this may or may not be total AI slop and my name is attached to it, d
 
 ## What
 
-A configurable data grid component for GPUI, built for the needs of [sqlly.app](https://sqlly.app). The library targets Rust 1.96+ and links against the crates.io releases of GPUI Kit: [`gpui-component`](https://crates.io/crates/gpui-component) 0.11 (whose resizable panels power the pivot sidebar split, and whose theme system the grid can mirror — see Theming) and the [`gpui-pre`](https://crates.io/crates/gpui-pre) publication of the current gpui API, consumed under the name `gpui` via a package rename. Everything comes from the registry:
+A configurable data grid component for GPUI, built for the needs of [sqlly.app](https://sqlly.app). The library targets Rust 1.98+ and links against the crates.io releases of GPUI Kit: [`gpui-component`](https://crates.io/crates/gpui-component) 0.11 (whose resizable panels power the pivot sidebar split, and whose theme system the grid can mirror — see Theming) and the [`gpui-pre`](https://crates.io/crates/gpui-pre) publication of the current gpui API, consumed under the name `gpui` via a package rename. Everything comes from the registry:
 
 ```toml
 [dependencies]
