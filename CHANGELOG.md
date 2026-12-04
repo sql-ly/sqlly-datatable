@@ -5,6 +5,11 @@ All notable changes to `sqlly-datatable` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [13.0.2] - 2026-12-04
+
+### Changed
+- `rust-version` is now 1.98.0. The previous 1.96.0 was never true for this dependency set: `gpui-pre-macos` 0.3.14 uses `Option::map_or_default`, which is unstable before 1.98. The new MSRV CI job caught it; hosts on 1.98 or later (SQLly pins 1.98) are unaffected.
+
 ## [13.0.1] - 2026-12-04
 
 ### Fixed
